@@ -44,6 +44,14 @@ quma-vision/
 - **视觉桥**（`vision-bridge/quma_vision_bridge.cpp`）：动态加载 `llama-b13526` 的 `mtmd.dll` / `llama.dll` / `ggml.dll` 与 `mmproj-BF16.gguf` + Qwen4 vocab-only GGUF，用 Windows WIC 解码图片并输出 `n_rows × 2048 float` 嵌入。
 - **780M 性能补丁**（`patches/pr7-gfx1103-perf.patch`）：来自 Quma 上游 PR #7（`kamilikk`，`perf(gfx1103): tune Qwen4 prompt projections and MoE kernels for Radeon 780M`），按原补丁头保留作者与归属。
 
+## 关于对比范围（重要说明）
+
+**本项目没有测试官方原版 Qwen4-35B-A3B 的长任务/全量 benchmark，也没有用官方 BF16/FP8 原版权重做同题对照。** 原因很直接：本机是 AMD Radeon 780M 核显（gfx1103，12 CU，UMA 共享内存，27.77 GiB 物理内存 / 可用合并显存约 17.80 GiB），而官方 BF16 权重约 70 GB，FP8 也远超这台核显机器能放下的显存与内存；在 780M 上加载原版去跑 Work360、APEX-Agents、TerminalBench 4.1 这类长链路 agentic 任务几乎不可行，耗时和成本都无法接受。
+
+所以本文所有数据都是**在 780M 上用 Quma 混合量化 + DFlash2 + 32K 上下文，自己做的最小验证**：单图 OCR、短题真值、工具调用闭环、同题开关速度对比。它只能说明「这条本地链路能不能跑、跑到什么程度」，**不能等同于官方原版长任务评测，也不与官方公开分数做直接高低对比**；官方模型卡里的 `score.png` 在这里只作为任务名称来源引用。
+
+作者水平有限，这只是核显环境下的个人折腾与记录，结论保守、不夸大。**非常欢迎各位大神交流讨论、批评指正，一起完善 4D M-RoPE、视觉定位与更完整的评测。**
+
 ## 实测结果摘要
 
 - 真值发票单图 OCR：9 个字段全对，DFlash2 + Vision 下 **70.8 tok/s**（prefill 3408 ms，decode 2839 ms，mean_accept 5.15）。
