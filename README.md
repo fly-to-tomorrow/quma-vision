@@ -1,0 +1,77 @@
+# Quma-Vision（开源补丁版）
+
+> 面向 AMD RDNA 3 / 3.5 核显（780M / 890M 等）的 Qwen4-35B-A3B 本地推理服务：在 [Quma v0.2.3](https://github.com/Zenon-Chen/Quma) 基础上，补齐 Qwen4 多模态视觉输入（OpenAI `image_url`），并保持原有的 DFlash2 树投机解码、OpenAI 兼容 HTTP/SSE 与工具调用能力。
+
+## 可以开源吗？可以，但必须遵守上游许可
+
+本仓库是 **Quma v0.2.3 的衍生作品**，完整继承上游 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（Copyright (c) 2026 ZenonChen）。该许可允许使用、修改、分发、商业使用，只要：
+
+1. 保留 `LICENSE` 与版权声明、MITNC Section 2（NO CLAUDE EXCLUSION）并在分发物/衍生作品中沿用；
+2. 不向 Excluded Party（Anthropic / Claude 相关）授权或转让；
+3. 自担风险，无担保。
+
+**不要删除或改写上游 `LICENSE`**。本仓库自己新增的视觉桥与集成代码也按同一 MITNC-1.0 发布（在文件头标注 `SPDX-License-Identifier: LicenseRef-MITNC-1.0`）。
+
+## 仓库结构（推荐：补丁 + 源码，不打包权重/二进制）
+
+```
+quma-vision/
+├── LICENSE                         # 上游 MITNC-1.0 原文，勿改
+├── NOTICE.md                       # 衍生作品归属说明
+├── README.md                       # 本文件
+├── patches/
+│   ├── quma-vision-upstream.patch   # 基于 Quma v0.2.3 + PR7 的视觉集成补丁（7 个修改 + vision.rs 新增）
+│   └── pr7-gfx1103-perf.patch       # 上游 PR #7 的 780M 性能补丁（来源见下）
+├── vision-bridge/
+│   └── quma_vision_bridge.cpp       # 新增：视觉桥 DLL 源码（WIC + mtmd/llama.dll）
+├── docs/
+│   ├── BUILD.md                    # 构建步骤（补丁如何应用、视觉桥如何编译）
+│   └── VERIFIED.md                 # 实测结果、限制与依赖清单
+└── scripts/
+    └── apply-quma-vision.ps1       # 一键把补丁应用到 Quma v0.2.3 源码并编译
+```
+
+> 权重（`.quma`、PLE、DFlash2 GGUF、mmproj）、编译产物（`.exe` / `.dll`）、`data/` 与 `target/` **不要提交到 Git**：体积大、部分受各自模型许可约束，且可由用户自行下载。
+
+## 与上游 Quma v0.2.3 的差异
+
+- **引擎 C ABI 扩展**（`engine/quma_engine_dll.cu`）：新增 `quma_vision_set_embeddings`、`vision_active` 仅在 prefill 消费视觉行，前缀复用时跳过已消费的 `<|image_pad|>`，避免 DFlash2 误用视觉向量。
+- **Rust 服务集成**（`shell/crates/quma-server/src/{vision.rs,dll.rs,tokenizer.rs,worker.rs,server.rs,main.rs}`、`quma-core/src/capi.rs`）：
+  - `image_url` 支持 base64 data URI、本地路径、`file://` / `file:///C:/...`（Windows 路径规范化）；不支持远程 `http(s)` URL；
+  - `/health` 返回 `"vision": true`；
+  - 含图请求强制 `QUMA_GEN_FLAG_FORCE_RESET`（不同图片占位 token 相同，防止误用旧 KV）；
+  - 启动参数 `--vision-bridge/--vision-llama-dir/--vision-mmproj/--vision-vocab/--no-vision` 及自动探测。
+- **视觉桥**（`vision-bridge/quma_vision_bridge.cpp`）：动态加载 `llama-b13526` 的 `mtmd.dll` / `llama.dll` / `ggml.dll` 与 `mmproj-BF16.gguf` + Qwen4 vocab-only GGUF，用 Windows WIC 解码图片并输出 `n_rows × 2048 float` 嵌入。
+- **780M 性能补丁**（`patches/pr7-gfx1103-perf.patch`）：来自 Quma 上游 PR #7（`kamilikk`，`perf(gfx1103): tune Qwen4 prompt projections and MoE kernels for Radeon 780M`），按原补丁头保留作者与归属。
+
+## 实测结果摘要
+
+- 真值发票单图 OCR：9 个字段全对，DFlash2 + Vision 下 **70.8 tok/s**（prefill 3408 ms，decode 2839 ms，mean_accept 5.15）。
+- 工具调用 `read_file` 两轮闭环：正确生成 `tool_calls` 并依据 `role=tool` 结果作答。
+- DFlash2 同题开关对比：纯文本未变慢（中文开放 33.8 vs 30.6 tok/s，代码 53.7 vs 31.1 tok/s，数学 74.9 vs 29.2 tok/s）。
+- 经典短题 10 题 9 题核心正确（压缩单行递归代码题输出错误，详情见 `docs/VERIFIED.md`）。
+- 上下文 32768，GPU AMD Radeon 780M（gfx1103，12 CU），`/health` `vision=true`、`has_draft=true`、`spec_mode=tree`、`estimated_vram_gib=10.63`，推理后剩余显存约 1.13 GiB。
+
+## 已知限制
+
+- 视觉采用**最小验证方案（单轴标量 RoPE）**，未实现 4D M-RoPE；复杂 grounding/定位精度未验证。
+- 不支持远程 `http(s)` 图片 URL、视频与音频输入。
+- DFlash2 下 `greedy_locked=true`（temperature 强制 0；需随机采样请 `--allow-sampling` 或 `--no-draft`）。
+- 含图请求不复用前缀缓存；纯文本多轮前缀复用正常。
+- 需 Windows 11、AMD RDNA 3 / 3.5 核显、可用合并显存 ≥ 11 GiB、ROCm 编译工具链（仅源码构建时）。
+
+## 快速复现
+
+详见 `docs/BUILD.md`。简述：
+
+1. 下载 Quma v0.2.3 源码（上游 tag，含 MITNC-1.0 许可）；
+2. 依次应用 `patches/pr7-gfx1103-perf.patch` 与 `patches/quma-vision-upstream.patch`；
+3. 把 `vision-bridge/quma_vision_bridge.cpp` 放入 `<Quma>/patch_vision/` 并编译 `quma_vision_bridge.dll`；
+4. 按上游 `README.md` 编译 `engine/quma_engine.dll` 与 `quma-server.exe`；
+5. 准备官方 Qwen4 权重（`.quma` + PLE + DFlash2 + tiktoken）、`mmproj-BF16.gguf` 与 vocab-only GGUF，启动 `quma.exe serve`；`--ctx 32768` 时自动加载视觉桥。
+
+## 致谢与许可
+
+- 上游项目：[Zenon-Chen/Quma](https://github.com/Zenon-Chen/Quma)（MITNC-1.0；权重 Apache-2.0）。
+- 视觉编码依赖 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 的 `mtmd` 后端与 [Unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) 的 mmproj / engram 资产。
+- 本仓库新增代码沿用上游 MITNC-1.0，见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。

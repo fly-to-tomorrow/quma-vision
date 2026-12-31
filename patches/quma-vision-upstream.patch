@@ -1,0 +1,966 @@
+--- a/engine/quma_engine_dll.cu
++++ b/engine/quma_engine_dll.cu
+@@ -119,6 +119,14 @@
+     const uint16_t * tok_embd_mmap = nullptr;
+     uint64_t tok_embd_file_off = 0;
+     QumaPleReader ple_reader;
++
++    // === Quma-Vision (最小验证) ===
++    // 外部视觉向量（每行 2048 float），遇到 <|image_pad|> (248056) 时按顺序替换 tok_embd 行。
++    bool    has_vision = false;
++    bool    vision_active = false; // 仅在 prefill 阶段消费视觉向量，草稿/验证路径不消耗
++    std::vector<float> vision_embd;
++    size_t  vision_row_used = 0;
++    size_t  vision_row_total = 0;
+ 
+     void * d_weights = nullptr;
+     void * d_state   = nullptr;
+@@ -707,6 +715,16 @@
+             std::memset(dst_2048, 0, 2048 * sizeof(float));
+             return;
+         }
++        if (has_vision && vision_active && tok == 248056) { // <|image_pad|> : 用外部视觉向量替换
++            const size_t idx = (size_t) vision_row_used;
++            if (idx < vision_embd.size()) {
++                std::memcpy(dst_2048, vision_embd.data() + idx * 2048, 2048 * sizeof(float));
++                ++vision_row_used;
++            } else {
++                std::memset(dst_2048, 0, 2048 * sizeof(float));
++            }
++            return;
++        }
+         if (tok_embd_mmap) {
+             const uint16_t * row_f16 = tok_embd_mmap + (size_t) tok * 2048ULL;
+             for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
+@@ -1632,10 +1650,17 @@
+                 n_reused = 0;
+             }
+             st_out.n_prefix_reused = n_reused;
++            // 视觉向量仅在 prefill 阶段按顺序消耗：重置计数器，使得从 n_reused 开始的 <|image_pad|> 依次取向量
++            engine->eng.vision_row_used = 0;
++            // 若存在前缀复用，先跳过已有前缀中的 image_pad（已消耗）
++            for (int32_t i = 0; i < n_reused; ++i) {
++                if (prompt_ids[i] == 248056) ++engine->eng.vision_row_used;
++            }
+ 
+             // 2. Delta prefill (+ DFlash2 feature inject whenever engine->has_draft so df2.kv_ctx == eng.kv_len!)
+             auto t_pp0 = std::chrono::steady_clock::now();
+             int32_t first_tok = -1;
++            engine->eng.vision_active = engine->eng.has_vision;
+             for (int32_t off = n_reused; off < n_prompt; ) {
+                 if (engine->cancel_flag.load(std::memory_order_acquire)) {
+                     hipError_t se = hipStreamSynchronize(engine->eng.stream);
+@@ -1673,6 +1698,7 @@
+                 }
+                 off += n;
+             }
++            engine->eng.vision_active = false;
+             if (engine->has_draft && gp.max_new_tokens == 0) {
+                 hipError_t e = hipStreamSynchronize(engine->eng.stream);
+                 if (e != hipSuccess) return fail_midflight(quma_hip_err(e, "prefill-only sync", err), err);
+@@ -2013,4 +2039,31 @@
+     }
+ }
+ 
++// ============================================================================
++// Quma-Vision（最小验证）：设置/清除外部视觉向量
++// image_embd: n_rows * 2048 float（行主序，与 mmproj 输出一致）
++// 遇 <|image_pad|>（token 248056）时按顺序替换 tok_embd 行
++// ============================================================================
++QUMA_API QumaStatus QUMA_CALL quma_vision_set_embeddings(
++        QumaEngineHandle engine,
++        const float * image_embd,
++        int32_t n_rows) {
++    if (!engine) { set_error_tls("quma_vision_set_embeddings: engine is NULL"); return QUMA_ERR_INVALID_ARG; }
++    if (n_rows < 0 || (n_rows > 0 && !image_embd)) {
++        set_error_tls("quma_vision_set_embeddings: invalid args");
++        return QUMA_ERR_INVALID_ARG;
++    }
++    std::lock_guard<std::mutex> lk(engine->op_mtx);
++    engine->eng.has_vision = (n_rows > 0);
++    engine->eng.vision_active = false;
++    engine->eng.vision_row_used = 0;
++    engine->eng.vision_row_total = (size_t) n_rows;
++    if (n_rows > 0) {
++        engine->eng.vision_embd.assign(image_embd, image_embd + (size_t) n_rows * 2048);
++    } else {
++        engine->eng.vision_embd.clear();
++    }
++    return QUMA_OK;
++}
++
+ } // extern "C"
+--- a/shell/crates/quma-core/src/capi.rs
++++ b/shell/crates/quma-core/src/capi.rs
+@@ -317,6 +317,10 @@
+     out_stats: *mut QumaGenStats,
+ ) -> i32;
+ 
++/// Quma-Vision 扩展导出（可选）：设置/清除外部视觉向量（n_rows × 2048 f32）。
++pub type PfnQumaVisionSetEmbeddings =
++    unsafe extern "C" fn(engine: QumaEngineHandle, image_embd: *const f32, n_rows: i32) -> i32;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+--- a/shell/crates/quma-server/src/dll.rs
++++ b/shell/crates/quma-server/src/dll.rs
+@@ -89,6 +89,8 @@
+     pub session_reset: PfnQumaSessionReset,
+     pub engine_cancel: PfnQumaEngineCancel,
+     pub generate: PfnQumaGenerate,
++    /// Quma-Vision 扩展导出（可选；原版引擎缺失时为 None）
++    pub vision_set_embeddings: Option<PfnQumaVisionSetEmbeddings>,
+ }
+ 
+ unsafe impl Send for QumaDll {}
+@@ -122,6 +124,15 @@
+         );
+     }
+     Ok(std::mem::transmute_copy(&ptr))
++}
++
++unsafe fn load_optional_symbol<T>(hmod: HMODULE, name: &'static [u8]) -> Option<T> {
++    let ptr = GetProcAddress(hmod, name.as_ptr());
++    if ptr.is_none() {
++        None
++    } else {
++        Some(std::mem::transmute_copy(&ptr))
++    }
+ }
+ 
+ impl QumaDll {
+@@ -189,6 +200,10 @@
+                     session_reset: load_symbol(hmod, b"quma_session_reset\0")?,
+                     engine_cancel: load_symbol(hmod, b"quma_engine_cancel\0")?,
+                     generate: load_symbol(hmod, b"quma_generate\0")?,
++                    vision_set_embeddings: load_optional_symbol(
++                        hmod,
++                        b"quma_vision_set_embeddings\0",
++                    ),
+                 })
+             };
+ 
+@@ -396,6 +411,38 @@
+         let mut params = QumaGenParams::default();
+         unsafe { (self.dll.gen_params_default)(&mut params) };
+         params
++    }
++
++    /// 当前加载的引擎 DLL 是否包含 Quma-Vision 扩展导出。
++    pub fn has_vision_support(&self) -> bool {
++        self.dll.vision_set_embeddings.is_some()
++    }
++
++    /// 设置/清除视觉向量（`n_rows == 0` 时清除）。
++    pub fn set_vision_embeddings(&self, embd: &[f32], n_rows: i32) -> Result<()> {
++        let Some(f) = self.dll.vision_set_embeddings else {
++            bail!("quma_engine.dll 缺少 Quma-Vision 扩展导出 quma_vision_set_embeddings");
++        };
++        if n_rows < 0 {
++            bail!("invalid vision n_rows={n_rows}");
++        }
++        if n_rows > 0 && embd.len() < n_rows as usize * 2048 {
++            bail!(
++                "vision embeddings buffer too small: got {} floats, need {}",
++                embd.len(),
++                n_rows as usize * 2048
++            );
++        }
++        let ptr = if n_rows > 0 {
++            embd.as_ptr()
++        } else {
++            std::ptr::null()
++        };
++        let st = unsafe { f(self.handle, ptr, n_rows) };
++        if st != QUMA_OK {
++            bail!("{}", self.dll.format_status(st, self.handle));
++        }
++        Ok(())
+     }
+ 
+     /// Invoke `quma_generate` synchronously with a panic-isolated Rust token closure.
+--- a/shell/crates/quma-server/src/main.rs
++++ b/shell/crates/quma-server/src/main.rs
+@@ -9,6 +9,7 @@
+ mod server;
+ mod stream;
+ mod tokenizer;
++mod vision;
+ mod worker;
+ 
+ use anyhow::{bail, Context, Result};
+@@ -26,6 +27,7 @@
+ use std::time::{Instant, SystemTime, UNIX_EPOCH};
+ use tokenizer::{normalize_thinking_controls, Qwen4Tokenizer};
+ use tracing::{info, warn};
++use vision::VisionBridge;
+ use worker::WorkerHandle;
+ 
+ #[derive(Debug, Parser)]
+@@ -126,6 +128,26 @@
+     /// Override bind port (default: 8080 or preset server_defaults.bind_port)
+     #[arg(long)]
+     port: Option<u16>,
++
++    /// Path to quma_vision_bridge.dll (auto-detected next to the engine DLL when omitted)
++    #[arg(long)]
++    vision_bridge: Option<PathBuf>,
++
++    /// llama.cpp runtime directory containing mtmd.dll/llama.dll/ggml.dll + Vulkan backend
++    #[arg(long)]
++    vision_llama_dir: Option<PathBuf>,
++
++    /// Multimodal projector mmproj GGUF path
++    #[arg(long)]
++    vision_mmproj: Option<PathBuf>,
++
++    /// Qwen4 GGUF used only for vocab loading (vocab-only)
++    #[arg(long)]
++    vision_vocab: Option<PathBuf>,
++
++    /// Disable Quma-Vision (force text-only mode)
++    #[arg(long)]
++    no_vision: bool,
+ }
+ 
+ fn default_builtin_preset() -> Preset {
+@@ -149,6 +171,74 @@
+         preset_default.max(1800)
+     } else {
+         preset_default
++    }
++}
++
++/// 自动探测并加载 Quma-Vision 视觉桥；缺少资源或初始化失败时仅告警并回退纯文本模式。
++fn load_vision_bridge(cli: &Cli, engine_dll: &Path) -> Option<Arc<VisionBridge>> {
++    if cli.no_vision {
++        return None;
++    }
++    let env_path = |k: &str| {
++        std::env::var_os(k)
++            .map(PathBuf::from)
++            .filter(|p| !p.as_os_str().is_empty())
++    };
++    let bridge = cli
++        .vision_bridge
++        .clone()
++        .or_else(|| {
++            engine_dll
++                .parent()
++                .map(|d| d.join("quma_vision_bridge.dll"))
++                .filter(|p| p.is_file())
++        })
++        .or_else(|| {
++            let cwd = PathBuf::from("engine").join("quma_vision_bridge.dll");
++            cwd.is_file().then_some(cwd)
++        });
++    let Some(bridge) = bridge else {
++        warn!("quma_vision_bridge.dll not found; Quma-Vision disabled (text-only mode)");
++        return None;
++    };
++    let llama_dir = cli
++        .vision_llama_dir
++        .clone()
++        .or_else(|| env_path("QUMA_VISION_LLAMA_DIR"))
++        .unwrap_or_else(|| PathBuf::from(r"D:\AI\environment\llama-b13526-rocm"));
++    let mmproj = cli
++        .vision_mmproj
++        .clone()
++        .or_else(|| env_path("QUMA_VISION_MMPROJ"))
++        .unwrap_or_else(|| PathBuf::from(r"D:\AI\模型\审查-Qwen4-mmproj\mmproj-BF16.gguf"));
++    let vocab = cli
++        .vision_vocab
++        .clone()
++        .or_else(|| env_path("QUMA_VISION_VOCAB"))
++        .unwrap_or_else(|| {
++            PathBuf::from(
++                r"D:\AI\模型\审查-Qwen4-35B-A3B-GGUF-v35\Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
++            )
++        });
++    for (name, p) in [
++        ("llama dir", &llama_dir),
++        ("mmproj", &mmproj),
++        ("vision vocab gguf", &vocab),
++    ] {
++        if !p.exists() {
++            warn!(
++                "vision resource missing ({name}: '{}'); Quma-Vision disabled (text-only mode)",
++                p.display()
++            );
++            return None;
++        }
++    }
++    match VisionBridge::load(&bridge, &llama_dir, &mmproj, &vocab) {
++        Ok(v) => Some(Arc::new(v)),
++        Err(e) => {
++            warn!("VisionBridge init failed ({e:#}); Quma-Vision disabled (text-only mode)");
++            None
++        }
+     }
+ }
+ 
+@@ -521,6 +611,15 @@
+     let engine = QumaEngineInstance::create(dll, &eng_cfg)?;
+     let max_queue = resolved.preset.server_defaults.max_queued_requests;
+     let (worker, gpu_thread) = WorkerHandle::spawn(engine, Arc::clone(&tokenizer), max_queue)?;
++    let vision = load_vision_bridge(&cli, &resolved.engine_dll);
++    info!(
++        "Vision: {}",
++        if vision.is_some() {
++            "enabled (Quma-Vision)"
++        } else {
++            "disabled (text-only)"
++        }
++    );
+ 
+     let host = cli
+         .host
+@@ -578,6 +677,7 @@
+         started_at: Instant::now(),
+         created_ts,
+         cors_allow_all: cli.cors_allow_all,
++        vision,
+     };
+ 
+     let app = build_router(state);
+@@ -673,6 +773,11 @@
+             cors_allow_all: false,
+             host: None,
+             port: None,
++            vision_bridge: None,
++            vision_llama_dir: None,
++            vision_mmproj: None,
++            vision_vocab: None,
++            no_vision: false,
+         }
+     }
+ 
+--- a/shell/crates/quma-server/src/server.rs
++++ b/shell/crates/quma-server/src/server.rs
+@@ -3,6 +3,7 @@
+ //! `/v1/chat/completions`, `/v1/quma/reset`).
+ 
+ use crate::stream::{ParsedToolCall, StreamDelta};
++use crate::vision::VisionBridge;
+ use crate::tokenizer::{
+     encode_qwen4_chat, normalize_thinking_controls, ChatMessage, Qwen4ChatOptions, Qwen4Tokenizer,
+ };
+@@ -56,6 +57,8 @@
+     pub started_at: Instant,
+     pub created_ts: u64,
+     pub cors_allow_all: bool,
++    /// Quma-Vision 视觉桥（None = 纯文本模式）
++    pub vision: Option<Arc<VisionBridge>>,
+ }
+ 
+ /// Match an HTTP `Origin` header against configured patterns (e.g. `http://localhost:*`,
+@@ -235,6 +238,7 @@
+         "greedy_locked": state.greedy_locked,
+         "allow_sampling": state.allow_sampling,
+         "default_reasoning_effort": state.preset.tokenizer_config.chat_protocol.default_reasoning_effort,
++        "vision": state.vision.is_some(),
+         "use_graph": state.use_graph,
+         "estimated_vram_gib": state.estimated_vram_gib,
+         "request_timeout_sec": state.request_timeout_sec,
+@@ -560,6 +564,84 @@
+     })
+ }
+ 
++/// 从 OpenAI messages 中按消息/part 顺序收集图片 URL（与 tokenizer::render_content 的遍历顺序一致）。
++fn collect_image_urls(messages: &[ChatMessage]) -> Vec<String> {
++    let mut urls = Vec::new();
++    for m in messages {
++        let Some(Value::Array(parts)) = m.content.as_ref() else {
++            continue;
++        };
++        for part in parts {
++            let ptype = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
++            if ptype != "image_url" && ptype != "image" {
++                continue;
++            }
++            let url = part
++                .get("image_url")
++                .and_then(|v| {
++                    v.get("url")
++                        .and_then(|u| u.as_str())
++                        .or_else(|| v.as_str())
++                })
++                .or_else(|| part.get("image").and_then(|v| v.as_str()))
++                .or_else(|| part.get("url").and_then(|v| v.as_str()))
++                .unwrap_or("");
++            urls.push(url.to_string());
++        }
++    }
++    urls
++}
++
++/// 解析图片源：base64 data URI 或本地文件路径（支持 file:// 前缀）。
++fn decode_image_source(src: &str) -> Result<Vec<u8>, String> {
++    let s = src.trim();
++    if s.is_empty() {
++        return Err("image part is missing its url".into());
++    }
++    if let Some(rest) = s.strip_prefix("data:") {
++        let (meta, payload) = rest
++            .split_once(',')
++            .ok_or_else(|| "malformed data URI".to_string())?;
++        if !meta.to_ascii_lowercase().contains(";base64") {
++            return Err(format!("unsupported data URI (only base64 is supported): {meta}"));
++        }
++        use base64::Engine as _;
++        return base64::engine::general_purpose::STANDARD
++            .decode(payload.trim())
++            .map_err(|e| format!("base64 decode failed: {e}"));
++    }
++    if let Some(rest) = s.strip_prefix("file://") {
++        // 兼容 Windows file URI：file:///C:/a.png / file://C:/a.png -> C:/a.png；file://server/share/a.png -> \\server\share\a.png
++        let norm = rest.replace('/', "\\");
++        let p = if let Some(after) = norm.strip_prefix('\\') {
++            if after.len() >= 2 && after.as_bytes()[1] == b':' {
++                std::path::PathBuf::from(after)
++            } else if after.is_empty() {
++                std::path::PathBuf::from(&norm)
++            } else {
++                std::path::PathBuf::from(format!("\\\\{}", after.trim_start_matches('\\')))
++            }
++        } else if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
++            std::path::PathBuf::from(&norm)
++        } else {
++            std::path::PathBuf::from(format!("\\\\{}", norm))
++        };
++        if p.is_file() {
++            return std::fs::read(&p)
++                .map_err(|e| format!("failed to read image file '{}': {e}", p.display()));
++        }
++    }
++    let p = std::path::Path::new(s);
++    if p.is_file() {
++        return std::fs::read(p).map_err(|e| format!("failed to read image file '{}': {e}", p.display()));
++    }
++    if s.starts_with("http://") || s.starts_with("https://") {
++        return Err("remote http(s) image_url is not supported; use a base64 data URI or a local file path".into());
++    }
++    let preview: String = s.chars().take(64).collect();
++    Err(format!("unrecognized image source (expect base64 data URI or local file path): {preview}"))
++}
++
+ async fn chat_completions_handler(
+     State(state): State<AppState>,
+     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
+@@ -626,6 +708,72 @@
+         req.tools.as_deref()
+     };
+ 
++    // 收集并按序编码所有图片：得到每图视觉 token 数与拼接后的视觉向量
++    let image_urls = collect_image_urls(&req.messages);
++    let mut image_token_counts: Vec<usize> = Vec::new();
++    let mut vision_embd: Vec<f32> = Vec::new();
++    let mut vision_rows: i32 = 0;
++    if !image_urls.is_empty() {
++        let Some(vision) = state.vision.clone() else {
++            return openai_error(
++                StatusCode::SERVICE_UNAVAILABLE,
++                "server_error",
++                "vision_unavailable",
++                "Quma-Vision is not enabled on this server (missing bridge dll / mmproj / vocab gguf); image requests are rejected. Start without --no-vision and verify vision resources.",
++            );
++        };
++        let mut decoded: Vec<Vec<u8>> = Vec::with_capacity(image_urls.len());
++        for (i, u) in image_urls.iter().enumerate() {
++            match decode_image_source(u) {
++                Ok(b) => decoded.push(b),
++                Err(e) => {
++                    return openai_error(
++                        StatusCode::BAD_REQUEST,
++                        "invalid_request_error",
++                        "invalid_image",
++                        format!("image #{}: {e}", i + 1),
++                    );
++                }
++            }
++        }
++        let encoded: Vec<(Vec<f32>, usize)> =
++            match tokio::task::spawn_blocking(move || -> Result<Vec<(Vec<f32>, usize)>, String> {
++                let mut out = Vec::with_capacity(decoded.len());
++                for (i, bytes) in decoded.into_iter().enumerate() {
++                    match vision.encode_image(&bytes) {
++                        Ok(v) => out.push(v),
++                        Err(e) => return Err(format!("image #{}: {e}", i + 1)),
++                    }
++                }
++                Ok(out)
++            })
++            .await
++            {
++                Ok(Ok(v)) => v,
++                Ok(Err(e)) => {
++                    return openai_error(
++                        StatusCode::BAD_REQUEST,
++                        "invalid_request_error",
++                        "vision_encode_error",
++                        e,
++                    );
++                }
++                Err(e) => {
++                    return openai_error(
++                        StatusCode::INTERNAL_SERVER_ERROR,
++                        "server_error",
++                        "vision_task_failed",
++                        e.to_string(),
++                    );
++                }
++            };
++        for (data, rows) in encoded {
++            image_token_counts.push(rows);
++            vision_embd.extend_from_slice(&data);
++            vision_rows += rows as i32;
++        }
++    }
++
+     let prompt_ids = match encode_qwen4_chat(
+         &state.tokenizer,
+         &req.messages,
+@@ -634,6 +782,7 @@
+             add_generation_prompt: true,
+             reasoning_effort: effort,
+             preserve_thinking,
++            image_token_counts: &image_token_counts,
+         },
+     ) {
+         Ok(ids) => ids,
+@@ -706,6 +855,10 @@
+     }
+     if !state.preset.generation_defaults.use_default_eos {
+         flags |= QUMA_GEN_FLAG_NO_DEFAULT_EOS;
++    }
++    if vision_rows > 0 {
++        // 含图请求强制重置前缀缓存：不同图片的占位 token 序列相同，前缀复用会误用旧 KV
++        flags |= QUMA_GEN_FLAG_FORCE_RESET;
+     }
+ 
+     let (event_tx, event_rx) = mpsc::unbounded_channel();
+@@ -731,6 +884,8 @@
+             .skip_special_tokens_in_text,
+         cancel_flag,
+         event_tx,
++        vision_embd,
++        vision_rows,
+     };
+ 
+     let guard = match state.worker.try_submit(job) {
+--- a/shell/crates/quma-server/src/tokenizer.rs
++++ b/shell/crates/quma-server/src/tokenizer.rs
+@@ -497,6 +497,8 @@
+     pub add_generation_prompt: bool,
+     pub reasoning_effort: ReasoningEffort,
+     pub preserve_thinking: bool,
++    /// 每张图片的视觉 token 数（按消息中出现顺序）；渲染为 `<|vision_start|>N×<|image_pad|><|vision_end|>`
++    pub image_token_counts: &'a [usize],
+ }
+ 
+ fn value_as_text(v: &Value) -> String {
+@@ -557,7 +559,12 @@
+     }
+ }
+ 
+-fn render_content(segs: &mut Vec<EncodeSegment>, content: Option<&Value>) -> Result<()> {
++fn render_content(
++    segs: &mut Vec<EncodeSegment>,
++    content: Option<&Value>,
++    image_token_counts: &[usize],
++    image_idx: &mut usize,
++) -> Result<()> {
+     let Some(val) = content else {
+         return Ok(());
+     };
+@@ -579,9 +586,24 @@
+                         let t = part.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                         push_dt(segs, t.to_string());
+                     }
+-                    "image" | "image_url" | "video" | "video_url" | "audio" | "audio_url" | "input_audio" => {
++                    "image" | "image_url" => {
++                        let n = *image_token_counts.get(*image_idx).ok_or_else(|| {
++                            anyhow!(
++                                "image content part is missing its encoded vision tokens (image #{})",
++                                *image_idx + 1
++                            )
++                        })?;
++                        *image_idx += 1;
++                        if n == 0 {
++                            bail!("image vision encoding returned 0 tokens");
++                        }
++                        push_sp(segs, "<|vision_start|>");
++                        push_sp(segs, "<|image_pad|>".repeat(n));
++                        push_sp(segs, "<|vision_end|>");
++                    }
++                    "video" | "video_url" | "audio" | "audio_url" | "input_audio" => {
+                         bail!(
+-                            "multimodal content part type '{ptype}' is not supported by this text-only Quma engine"
++                            "multimodal content part type '{ptype}' is not supported by this Quma engine"
+                         );
+                     }
+                     other => bail!("unsupported content part type '{other}'"),
+@@ -790,12 +812,18 @@
+     let tools_target = if !tools_norm.is_empty() { Some(0usize) } else { None };
+ 
+     let mut segs = Vec::new();
++    let mut image_idx = 0usize;
+     for (idx, m) in reordered.iter().enumerate() {
+         match m.role.as_str() {
+             "system" => {
+                 push_sp(&mut segs, "<|im_start|>system\n");
+                 let mut csegs = Vec::new();
+-                render_content(&mut csegs, m.content.as_ref())?;
++                render_content(
++                    &mut csegs,
++                    m.content.as_ref(),
++                    opts.image_token_counts,
++                    &mut image_idx,
++                )?;
+                 let has_text = csegs.iter().any(|s| !s.text.is_empty());
+                 segs.extend(csegs);
+                 if tools_target == Some(idx) {
+@@ -808,18 +836,33 @@
+             }
+             "user" => {
+                 push_sp(&mut segs, "<|im_start|>user\n");
+-                render_content(&mut segs, m.content.as_ref())?;
++                render_content(
++                    &mut segs,
++                    m.content.as_ref(),
++                    opts.image_token_counts,
++                    &mut image_idx,
++                )?;
+                 push_sp(&mut segs, "<|im_end|>\n");
+             }
+             "tool" => {
+                 push_sp(&mut segs, "<|im_start|>tool\n");
+-                render_content(&mut segs, m.content.as_ref())?;
++                render_content(
++                    &mut segs,
++                    m.content.as_ref(),
++                    opts.image_token_counts,
++                    &mut image_idx,
++                )?;
+                 push_sp(&mut segs, "\n<|im_end|>\n");
+             }
+             "assistant" => {
+                 push_sp(&mut segs, "<|im_start|>assistant\n");
+                 let mut content_block = Vec::new();
+-                render_content(&mut content_block, m.content.as_ref())?;
++                render_content(
++                    &mut content_block,
++                    m.content.as_ref(),
++                    opts.image_token_counts,
++                    &mut image_idx,
++                )?;
+ 
+                 // Canonicalize outer whitespace of historical assistant data segments
+                 for seg in &mut content_block {
+@@ -863,6 +906,14 @@
+             }
+             other => bail!("unsupported role '{other}'"),
+         }
++    }
++
++    if image_idx != opts.image_token_counts.len() {
++        bail!(
++            "vision token count mismatch: {} images in messages but {} encoded",
++            image_idx,
++            opts.image_token_counts.len()
++        );
+     }
+ 
+     if opts.add_generation_prompt {
+@@ -925,6 +976,7 @@
+             &tok,
+             &msgs,
+             &Qwen4ChatOptions {
++                image_token_counts: &[],
+                 tools: None,
+                 add_generation_prompt: true,
+                 reasoning_effort: ReasoningEffort::High,
+@@ -949,6 +1001,7 @@
+             &tok,
+             &msgs,
+             &Qwen4ChatOptions {
++                image_token_counts: &[],
+                 tools: None,
+                 add_generation_prompt: true,
+                 reasoning_effort: off,
+@@ -1006,6 +1059,7 @@
+         let segs_keep = build_qwen4_segments(
+             &msgs,
+             &Qwen4ChatOptions {
++                image_token_counts: &[],
+                 tools: None,
+                 add_generation_prompt: true,
+                 reasoning_effort: ReasoningEffort::High,
+@@ -1019,6 +1073,7 @@
+         let segs_strip = build_qwen4_segments(
+             &msgs,
+             &Qwen4ChatOptions {
++                image_token_counts: &[],
+                 tools: None,
+                 add_generation_prompt: true,
+                 reasoning_effort: ReasoningEffort::High,
+@@ -1048,6 +1103,7 @@
+         let err = build_qwen4_segments(
+             &msgs,
+             &Qwen4ChatOptions {
++                image_token_counts: &[],
+                 tools: None,
+                 add_generation_prompt: true,
+                 reasoning_effort: ReasoningEffort::Off,
+@@ -1055,7 +1111,7 @@
+             },
+         )
+         .unwrap_err();
+-        assert!(err.to_string().contains("not supported"));
++        assert!(err.to_string().contains("vision tokens"));
+ 
+         // Multipart text-only array (Open WebUI / Cherry Studio format) MUST still work!
+         let text_only = vec![ChatMessage {
+@@ -1073,6 +1129,7 @@
+         assert!(build_qwen4_segments(
+             &text_only,
+             &Qwen4ChatOptions {
++                image_token_counts: &[],
+                 tools: None,
+                 add_generation_prompt: true,
+                 reasoning_effort: ReasoningEffort::Off,
+@@ -1164,6 +1221,7 @@
+         let segs = build_qwen4_segments(
+             &msgs,
+             &Qwen4ChatOptions {
++                image_token_counts: &[],
+                 tools: None,
+                 add_generation_prompt: true,
+                 reasoning_effort: ReasoningEffort::Off,
+--- a/shell/crates/quma-server/src/worker.rs
++++ b/shell/crates/quma-server/src/worker.rs
+@@ -42,6 +42,9 @@
+     pub skip_special_tokens: bool,
+     pub cancel_flag: Arc<AtomicBool>,
+     pub event_tx: mpsc::UnboundedSender<JobEvent>,
++    /// Quma-Vision 视觉向量（n_rows × 2048 f32；无图时为空 / rows=0）
++    pub vision_embd: Vec<f32>,
++    pub vision_rows: i32,
+ }
+ 
+ /// Drop guard attached to Axum SSE streams and non-streaming futures.
+@@ -283,6 +286,35 @@
+         *guard = Some(job.job_id);
+     }
+ 
++    // 设置（或清除）视觉向量；失败时结束本任务并通知客户端
++    if eng.has_vision_support() {
++        if let Err(e) = eng.set_vision_embeddings(&job.vision_embd, job.vision_rows) {
++            error!("设置视觉向量失败: {e}");
++            if let Ok(mut guard) = active_job.lock() {
++                if *guard == Some(job.job_id) {
++                    *guard = None;
++                }
++            }
++            let _ = job.event_tx.send(JobEvent::Error {
++                status_code: QUMA_ERR_INTERNAL,
++                message: format!("设置视觉向量失败: {e}"),
++            });
++            return;
++        }
++    } else if job.vision_rows > 0 {
++        error!("引擎 DLL 不支持 Quma-Vision 扩展导出，无法处理含图请求");
++        if let Ok(mut guard) = active_job.lock() {
++            if *guard == Some(job.job_id) {
++                *guard = None;
++            }
++        }
++        let _ = job.event_tx.send(JobEvent::Error {
++            status_code: QUMA_ERR_UNSUPPORTED,
++            message: "引擎 DLL 不支持 Quma-Vision 扩展导出".into(),
++        });
++        return;
++    }
++
+     let mut params = eng.default_gen_params();
+     params.struct_size = std::mem::size_of::<QumaGenParams>() as u32;
+     params.flags = job.flags;
+--- /dev/null
++++ b/shell/crates/quma-server/src/vision.rs
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++//! Quma-Vision 视觉桥（动态加载 `quma_vision_bridge.dll`）：
++//! 将图片字节（PNG/JPEG/BMP/GIF/TIFF）编码为 Qwen4 视觉向量（n_rows × 2048 f32）。
++
++use crate::dll::normalize_windows_load_path;
++use anyhow::{bail, Context, Result};
++use std::ffi::{c_char, c_void, CString};
++use std::path::Path;
++use std::sync::Mutex;
++use tracing::info;
++use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
++use windows_sys::Win32::System::LibraryLoader::{
++    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
++    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
++};
++
++pub const VISION_DIM: usize = 2048;
++
++type PfnQvCreate = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> *mut c_void;
++type PfnQvDestroy = unsafe extern "C" fn(*mut c_void);
++type PfnQvEncode =
++    unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut *mut f32, *mut i32) -> i32;
++type PfnQvFree = unsafe extern "C" fn(*mut f32);
++
++fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
++    use std::os::windows::ffi::OsStrExt;
++    s.encode_wide().chain(std::iter::once(0)).collect()
++}
++
++unsafe fn load_sym<T>(hmod: HMODULE, name: &'static [u8]) -> Result<T> {
++    let ptr = GetProcAddress(hmod, name.as_ptr());
++    if ptr.is_none() {
++        bail!(
++            "quma_vision_bridge.dll 缺少导出 '{}' (Win32 error {})",
++            String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]),
++            GetLastError()
++        );
++    }
++    Ok(std::mem::transmute_copy(&ptr))
++}
++
++/// 线程安全的视觉编码上下文（内部用互斥串行化 GPU 编码）。
++pub struct VisionBridge {
++    hmod: HMODULE,
++    ctx: *mut c_void,
++    qv_destroy: PfnQvDestroy,
++    qv_encode: PfnQvEncode,
++    qv_free: PfnQvFree,
++    encode_mtx: Mutex<()>,
++}
++
++unsafe impl Send for VisionBridge {}
++unsafe impl Sync for VisionBridge {}
++
++impl VisionBridge {
++    pub fn load(
++        bridge_dll: &Path,
++        llama_dir: &Path,
++        mmproj_path: &Path,
++        vocab_gguf: &Path,
++    ) -> Result<Self> {
++        let clean_dll = normalize_windows_load_path(bridge_dll);
++        let dll_wide = to_wide_null(clean_dll.as_os_str());
++
++        let c_llama = CString::new(llama_dir.to_string_lossy().as_bytes())
++            .context("llama_dir 含 NUL 字节")?;
++        let c_mmproj = CString::new(mmproj_path.to_string_lossy().as_bytes())
++            .context("mmproj 路径含 NUL 字节")?;
++        let c_vocab = CString::new(vocab_gguf.to_string_lossy().as_bytes())
++            .context("vision vocab 路径含 NUL 字节")?;
++
++        unsafe {
++            let hmod = LoadLibraryExW(
++                dll_wide.as_ptr(),
++                std::ptr::null_mut(),
++                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
++            );
++            if hmod.is_null() {
++                bail!(
++                    "LoadLibraryExW('{}') 失败 (Win32 error {})",
++                    clean_dll.display(),
++                    GetLastError()
++                );
++            }
++
++            let qv_create: PfnQvCreate = match load_sym(hmod, b"qv_create\0") {
++                Ok(f) => f,
++                Err(e) => {
++                    FreeLibrary(hmod);
++                    return Err(e);
++                }
++            };
++            let qv_destroy: PfnQvDestroy = match load_sym(hmod, b"qv_destroy\0") {
++                Ok(f) => f,
++                Err(e) => {
++                    FreeLibrary(hmod);
++                    return Err(e);
++                }
++            };
++            let qv_encode: PfnQvEncode = match load_sym(hmod, b"qv_encode_image\0") {
++                Ok(f) => f,
++                Err(e) => {
++                    FreeLibrary(hmod);
++                    return Err(e);
++                }
++            };
++            let qv_free: PfnQvFree = match load_sym(hmod, b"qv_free_embd\0") {
++                Ok(f) => f,
++                Err(e) => {
++                    FreeLibrary(hmod);
++                    return Err(e);
++                }
++            };
++
++            let ctx = qv_create(c_llama.as_ptr(), c_mmproj.as_ptr(), c_vocab.as_ptr());
++            if ctx.is_null() {
++                FreeLibrary(hmod);
++                bail!(
++                    "qv_create 失败（llama_dir='{}', mmproj='{}', vocab='{}'）",
++                    llama_dir.display(),
++                    mmproj_path.display(),
++                    vocab_gguf.display()
++                );
++            }
++
++            info!(
++                "VisionBridge 已加载: bridge='{}', mmproj='{}'",
++                clean_dll.display(),
++                mmproj_path.display()
++            );
++            Ok(Self {
++                hmod,
++                ctx,
++                qv_destroy,
++                qv_encode,
++                qv_free,
++                encode_mtx: Mutex::new(()),
++            })
++        }
++    }
++
++    /// 编码单张图片字节，返回 (n_rows * 2048 行主序视觉向量, n_rows)。
++    pub fn encode_image(&self, bytes: &[u8]) -> Result<(Vec<f32>, usize)> {
++        if bytes.is_empty() {
++            bail!("图片字节为空");
++        }
++        let len = i32::try_from(bytes.len()).context("图片字节数超出 i32 范围")?;
++        let _lk = self.encode_mtx.lock().unwrap_or_else(|p| p.into_inner());
++        let mut embd: *mut f32 = std::ptr::null_mut();
++        let mut n_rows: i32 = 0;
++        let rc = unsafe { (self.qv_encode)(self.ctx, bytes.as_ptr(), len, &mut embd, &mut n_rows) };
++        if rc != 0 || embd.is_null() || n_rows <= 0 {
++            bail!("图片解码/视觉编码失败 (rc={rc}, n_rows={n_rows})");
++        }
++        let n = n_rows as usize;
++        let data = unsafe { std::slice::from_raw_parts(embd, n * VISION_DIM).to_vec() };
++        unsafe { (self.qv_free)(embd) };
++        Ok((data, n))
++    }
++}
++
++impl Drop for VisionBridge {
++    fn drop(&mut self) {
++        unsafe {
++            if !self.ctx.is_null() {
++                (self.qv_destroy)(self.ctx);
++                self.ctx = std::ptr::null_mut();
++            }
++            if !self.hmod.is_null() {
++                FreeLibrary(self.hmod);
++                self.hmod = std::ptr::null_mut();
++            }
++        }
++    }
++}

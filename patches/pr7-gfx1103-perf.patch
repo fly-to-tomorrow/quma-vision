@@ -1,0 +1,597 @@
+From fb04e3bd2b966ad28d40d144d495d4035c31967a Mon Sep 17 00:00:00 2001
+From: kamilikk <jamilushehu6161@gmail.com>
+Date: Wed, 30 Dec 2026 15:39:15 +0800
+Subject: [PATCH 1/2] perf(gfx1103): tune Qwen4 prompt projections and MoE
+ kernels for Radeon 780M
+
+Process full 16-token tiles in one projection and reuse the intermediate prefill graph. Use two-wave Base5 down projection, packed Gate/Up selector expansion and striped argmax on Phoenix. Extend dispatch and bitwise parity tests.
+---
+ engine/quma_gfx11_plan.cuh      | 27 ++++++++++++++++++++-----
+ engine/quma_kernels.cuh         |  7 +++++++
+ engine/tests/README.md          | 12 ++++++++---
+ engine/tests/test_gfx11_plan.cu | 36 +++++++++++++++++++++++++++++++--
+ 4 files changed, 72 insertions(+), 10 deletions(-)
+
+diff --git a/engine/quma_gfx11_plan.cuh b/engine/quma_gfx11_plan.cuh
+index 253048f..dd927e3 100644
+--- a/engine/quma_gfx11_plan.cuh
++++ b/engine/quma_gfx11_plan.cuh
+@@ -7,10 +7,14 @@
+ // same launch shapes for a given device. No process-global device state.
+ struct QumaGfx11Plan {
+     bool strix_point = false;
++    bool phoenix = false;
+ 
+     static QumaGfx11Plan for_device(const char * arch) {
+         // HIP may append target features, e.g. ":xnack-".
+-        return {std::strncmp(arch, "gfx1150", 7) == 0 && (arch[7] == 0 || arch[7] == ':')};
++        auto matches = [arch](const char * name) {
++            return std::strncmp(arch, name, 7) == 0 && (arch[7] == 0 || arch[7] == ':');
++        };
++        return {matches("gfx1150"), matches("gfx1103")};
+     }
+ 
+     bool fuse_decode(int n, bool tree_verify) const {
+@@ -20,7 +24,7 @@ struct QumaGfx11Plan {
+     bool cache_forward(int n, bool logits) const {
+         // Non-overlapping keys in graph_exec[17]. Partial prefills and
+         // the final chunk with an LM head must never replay slot 16.
+-        return logits ? n >= 1 && n <= 8 : strix_point && n == 16;
++        return logits ? n >= 1 && n <= 8 : (strix_point || phoenix) && n == 16;
+     }
+ 
+ private:
+@@ -54,6 +58,19 @@ public:
+                 lo, hi, scales, out, m, k, 0);
+             return;
+         }
++        // Full prompt tiles on Phoenix: stream each weight once for all 16
++        // tokens. Use four waves for wide inputs and two for the output.
++        if (phoenix && n == 16) {
++            const auto * w = static_cast<const uint4 *>(weights);
++            const auto * ws = weight_scales(weights, scales_off);
++            if (m > 4096)
++                k_quma_dense_w4a8_g32_soa_v2<16, true, 128><<<(m + 127) / 128, 128, 0, stream>>>(
++                    w, ws, lo, hi, scales, out, m, k, 0);
++            else
++                k_quma_dense_w4a8_g32_soa_v2<16, true, 64><<<(m + 63) / 64, 64, 0, stream>>>(
++                    w, ws, lo, hi, scales, out, m, k, 0);
++            return;
++        }
+         if (strix_point && n > 8 && n <= 16) {
+             project_tile<16>(stream, static_cast<const uint4 *>(weights), weight_scales(weights, scales_off),
+                              lo, hi, scales, out, m, k, n);
+@@ -93,10 +110,10 @@ public:
+             k_quma_router_topk_dedup<false><<<1, 256, 0, stream>>>(args..., n);
+     }
+ 
+-    // Two Wave32s per workgroup on gfx1150; four on other targets.
++    // Two Wave32s per workgroup on gfx1103 and gfx1150; four on other targets.
+     template<typename... Args>
+     void moe_down(hipStream_t stream, int n, Args... args) const {
+-        if (strix_point) {
++        if (strix_point || phoenix) {
+             k_quma_moe_dn_base5_soa_dedup<64><<<dim3(2048 / 64, n * 8), 64, 0, stream>>>(args...);
+         } else {
+             k_quma_moe_dn_base5_soa_dedup<128><<<dim3(2048 / 128, n * 8), 128, 0, stream>>>(args...);
+@@ -105,7 +122,7 @@ public:
+ 
+     void argmax(hipStream_t stream, const float * logits, int vocab, int n,
+                 int32_t * ids, float * vals, float * split_k) const {
+-        if (!strix_point) {
++        if (!strix_point && !phoenix) {
+             k_quma_argmax_vocab<1><<<n, 256, 0, stream>>>(logits, ids, vals, vocab);
+             return;
+         }
+diff --git a/engine/quma_kernels.cuh b/engine/quma_kernels.cuh
+index f6c8707..f0b148c 100644
+--- a/engine/quma_kernels.cuh
++++ b/engine/quma_kernels.cuh
+@@ -46,7 +46,14 @@ static __device__ __forceinline__ float quma_warp_max(float x) {
+ 
+ static constexpr uint32_t QUMA_LLOYD4_I8X4 = 0x7924DC87u; // {-121, -36, +36, +121}
+ static __device__ __forceinline__ uint32_t quma_perm_lloyd4(uint32_t q8) {
++#if defined(__gfx1103__)
++    // Spread the low byte into four byte selectors for v_perm. The first
++    // multiply separates nibbles by 16 bits, the second separates pairs by 8.
++    const uint32_t nibbles = ((q8 & 0xffu) * 0x1001u) & 0x000f000fu;
++    const uint32_t s = (nibbles * 65u) & 0x03030303u;
++#else
+     uint32_t s = (q8 & 0x03u) | ((q8 & 0x0Cu) << 6) | ((q8 & 0x30u) << 12) | ((q8 & 0xC0u) << 18);
++#endif
+     return __builtin_amdgcn_perm(0u, QUMA_LLOYD4_I8X4, s);
+ }
+ 
+diff --git a/engine/tests/README.md b/engine/tests/README.md
+index c982782..0527644 100644
+--- a/engine/tests/README.md
++++ b/engine/tests/README.md
+@@ -1,5 +1,11 @@
+ # Qwen4 on GFX11
+ 
++## Phoenix (gfx1103)
++
++Full 16-token prompt tiles use a single projection with 128 threads for wide matrices and 64 for the output projection. Intermediate tiles can reuse graph slot 16. Shorter tiles use the generic projection. Phoenix uses the two-wave Base5 down projection and striped vocabulary scan described below. Its Gate/Up path expands a packed byte into four two-bit selectors with two masked multiplies. No model repacking is required.
++
++Run the plan test with --offload-arch=gfx1103 to exercise the Phoenix device code. It checks every packed byte, compares the Phoenix plan with the generic dispatch, and also exercises the Strix Point plan.
++
+ ## What changes on Strix Point
+ 
+ The launch plan lives in `engine/quma_gfx11_plan.cuh`. Both the CLI and DLL select it once from the HIP device architecture. It reuses the existing Qwen4 weights, W4A8 kernel and C ABI.
+@@ -9,12 +15,12 @@ Both entry points record their production graph through `quma_forward.cuh`. On g
+ During single-token decode, `quma_gdn_updates.cuh` keeps the last zero to three rank-one updates as FP32 operands in otherwise idle tree scratch. It replays the multiplications in the original order and writes the full 60 MiB state every fourth step. The decode loop flushes any partial window before returning a reusable session, including early stops. Prefill and graph warmup always request immediate writeback. The number of pending updates is a device input, so the graph does not need to be recaptured for each position.
+ 
+ * Prompt tiles of 9 through 16 tokens use a single 64-thread projection for each GDN and attention matrix. Dispatching the exact width avoids reading the weights twice and requires no padded rows. The K reduction order stays the same.
+-* The Base5 expert down projection uses two Wave32s per workgroup, with two chunks unrolled per iteration. The grid covers the same 2048 output rows. Each thread loads two lookup entries after the block checks for an active expert. The other GFX11 targets retain four Wave32s per workgroup.
++* The Base5 expert down projection uses two Wave32s per workgroup, with two chunks unrolled per iteration. The grid covers the same 2048 output rows. Each thread loads two lookup entries after the block checks for an active expert. Targets other than gfx1103 and gfx1150 retain four Wave32s per workgroup.
+ * Single-token decoding specializes the GDN/GQA output projections, the HC up projection and the FP16 GDN/router gates. The router ranks the eight distinct selected experts directly. It preserves ascending expert order and the permutation for the final top-eight sum.
+ * When a draft is loaded but the request uses single-token decoding, the DLL stages up to 16 rows of target features in the existing gather buffer. The last partial batch is flushed on every normal loop exit, including cancellation, before another request can reuse the prefix. A server started with `--no-draft` runs without this work.
+ * Graph slot 16 is reserved for full intermediate prompt tiles without the LM head. The final tile still computes logits. Tree graphs have a separate cache.
+ * The vocabulary scan uses 64 stripes per token and a second Wave32 reduction. Both passes break ties by the lowest ID. The second pass reuses space in the completed Split-K workspace, with no extra GPU allocation.
+-* On other GFX11 devices the plan selects the existing tile sizes and single-block vocabulary scan.
++* On GFX11 devices other than gfx1103 and gfx1150 the plan selects the existing tile sizes and single-block vocabulary scan.
+ 
+ The Windows launcher keeps the combined dedicated and shared GPU memory check introduced in v0.2.2. The HIP architecture selects the kernel plan independently of the amount of memory reserved in firmware.
+ 
+@@ -45,7 +51,7 @@ $sdk = $env:ROCM_PATH
+ 
+ The GDN test compares each output and the entire 30-layer state byte for byte against immediate updates. It includes complete and partial windows. Run this test with the same compiler and flags as the engine, since fused multiply-add contraction can change rounding.
+ 
+-The host test uses small synthetic GGUF files. The HIP test compares both plans on the same GPU without model weights. It covers projection widths 1 and 8 through 16, untouched tail rows, HC up, both FP16 gate shapes, routing arrays including equal scores, repeated expert hits and argmax ties. Set the target architecture to the GPU that will run the test. The optional Rust asset tests expect an unpacked weights directory with `tiktoken.model` at its root and a built DLL in `engine/`.
++The host test uses small synthetic GGUF files. The HIP test compares the three plans on the same GPU without model weights. It covers projection widths 1 and 8 through 16, untouched tail rows, HC up, both FP16 gate shapes, routing arrays including equal scores, repeated expert hits and argmax ties. Set the target architecture to the GPU that will run the test. The optional Rust asset tests expect an unpacked weights directory with `tiktoken.model` at its root and a built DLL in `engine/`.
+ 
+ ## Compare services
+ 
+diff --git a/engine/tests/test_gfx11_plan.cu b/engine/tests/test_gfx11_plan.cu
+index 8975521..d8c0eb1 100644
+--- a/engine/tests/test_gfx11_plan.cu
++++ b/engine/tests/test_gfx11_plan.cu
+@@ -182,8 +182,40 @@ static void check_moe_down(QumaGfx11Plan base, QumaGfx11Plan tuned) {
+                                       probs, input, scales, dst}) check(hipFree(p));
+ }
+ 
++static __global__ void expand_codes(uint32_t * out) {
++    out[threadIdx.x] = quma_perm_lloyd4(0xabcdef00u | threadIdx.x);
++}
++
++static void check_codes() {
++    uint32_t actual[256];
++    uint32_t * dst;
++    check(hipMalloc(&dst, sizeof(actual)));
++    expand_codes<<<1, 256>>>(dst);
++    check(hipMemcpy(actual, dst, sizeof(actual), hipMemcpyDeviceToHost));
++    check(hipFree(dst));
++    for (unsigned i = 0; i < 256; ++i) {
++        uint32_t expected = 0;
++        for (int j = 0; j < 4; ++j) {
++            unsigned code = (i >> (2 * j)) & 3u;
++            expected |= ((QUMA_LLOYD4_I8X4 >> (8 * code)) & 255u) << (8 * j);
++        }
++        assert(actual[i] == expected);
++    }
++}
++
+ int main() {
+-    const auto base = QumaGfx11Plan::for_device("gfx1103");
++    check_codes();
++    const auto base = QumaGfx11Plan::for_device("gfx1151");
++    const auto phoenix = QumaGfx11Plan::for_device("gfx1103:xnack-");
++    assert(phoenix.phoenix && !phoenix.strix_point && !base.phoenix);
++    assert(QumaGfx11Plan::for_device("gfx1103").phoenix);
++    assert(!QumaGfx11Plan::for_device("gfx11030").phoenix);
++    assert(phoenix.cache_forward(16, false) && !phoenix.cache_forward(16, true));
++    assert(!phoenix.cache_forward(15, false) && !phoenix.fuse_decode(1, false));
++    check_projection(base, phoenix, 12288, 2048);
++    check_projection(base, phoenix, 9216, 2048);
++    check_projection(base, phoenix, 2048, 4096);
++    check_moe_down(base, phoenix);
+     const auto tuned = QumaGfx11Plan::for_device("gfx1150:xnack-");
+     assert(tuned.strix_point && !base.strix_point);
+     assert(!QumaGfx11Plan::for_device("gfx11500").strix_point);
+@@ -214,7 +246,7 @@ int main() {
+         }
+         check(hipMemcpy(logits, data.data(), data.size() * sizeof(float), hipMemcpyHostToDevice));
+         for (int n : {1, 2, 5, 6, 8}) {
+-            for (auto plan : {base, tuned}) {
++            for (auto plan : {base, tuned, phoenix}) {
+                 plan.argmax(nullptr, logits, v, n, ids, scores, scratch);
+                 int32_t result[8];
+                 float values[8];
+
+From e8db9cd7e3175477550b44f854c5bc0211e13d89 Mon Sep 17 00:00:00 2001
+From: kamilikk <jamilushehu6161@gmail.com>
+Date: Wed, 30 Dec 2026 19:18:11 +0800
+Subject: [PATCH 2/2] perf(gfx1103): reuse unpacked MoE weights across up to
+ four tokens
+
+Share Gate/Up and Base5 Down unpacking within each routed expert. Use exact-width tails and retain the existing kernels for one or two tokens and for other targets.
+
+Check both projections against their original kernels across 256 synthetic routes. Keep the CLI diagnostic launches aligned with the production plan.
+---
+ engine/quma_engine.cu          |   4 +-
+ engine/quma_forward.cuh        |   3 +-
+ engine/quma_gfx11_plan.cuh     |  13 ++-
+ engine/quma_moe_reuse.cuh      | 175 +++++++++++++++++++++++++++++++++
+ engine/tests/README.md         |   4 +
+ engine/tests/test_moe_reuse.cu | 103 +++++++++++++++++++
+ 6 files changed, 297 insertions(+), 5 deletions(-)
+ create mode 100644 engine/quma_moe_reuse.cuh
+ create mode 100644 engine/tests/test_moe_reuse.cu
+
+diff --git a/engine/quma_engine.cu b/engine/quma_engine.cu
+index 099ee64..c0e30d0 100644
+--- a/engine/quma_engine.cu
++++ b/engine/quma_engine.cu
+@@ -698,7 +698,7 @@ struct QumaEngine {
+                 k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
+             });
+             t_moe_gu += t_ms([&]{
+-                k_quma_moe_gu_4a_soa_dedup<<<dim3(8, N * 8), 64, 0, stream>>>(lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
++                plan.moe_up(stream, N, lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
+             });
+             t_moe_mid += t_ms([&]{
+                 k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
+@@ -824,7 +824,7 @@ struct QumaEngine {
+                 plan.gate(stream, lw.router, d_mixed, d_router_l, 256, N);
+                 plan.route(stream, N, d_router_l, d_ue, d_uo, d_uc, d_pt, d_pw, d_tpid, d_n_uniq);
+                 k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, stream>>>(d_mixed, d_signs_in, d_xq8, d_xsc, moe_gu_scale);
+-                k_quma_moe_gu_4a_soa_dedup<<<dim3(8, N * 8), 64, 0, stream>>>(lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
++                plan.moe_up(stream, N, lw.moe_gu, d_n_uniq, d_ue, d_uo, d_uc, d_pt, (const int4 *) d_xq8, d_xsc, d_hmid);
+                 snap(p + "moe_hmid", d_hmid, N * 8 * 512);
+                 k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, stream>>>(d_hmid, d_signs_mid, d_hq8p, d_hsc, moe_dn_scale);
+                 plan.moe_down(stream, N, d_lut125, lw.moe_dn, d_n_uniq, d_ue, d_uo, d_uc, d_pt, d_pw,
+diff --git a/engine/quma_forward.cuh b/engine/quma_forward.cuh
+index 9640e73..9bec060 100644
+--- a/engine/quma_forward.cuh
++++ b/engine/quma_forward.cuh
+@@ -81,8 +81,7 @@ inline void run_ffn(Core & e, const Layer & lw, int N, bool fused) {
+     e.plan.gate(e.stream, lw.router, e.d_mixed, e.d_router_l, 256, N);
+     e.plan.route(e.stream, N, e.d_router_l, e.d_ue, e.d_uo, e.d_uc, e.d_pt, e.d_pw, e.d_tpid, e.d_n_uniq);
+     k_quma_fwht256_quant_in<<<dim3(8, N), 256, 0, e.stream>>>(e.d_mixed, e.d_signs_in, e.d_xq8, e.d_xsc, e.moe_gu_scale);
+-    const int max_grid_u = N * 8;
+-    k_quma_moe_gu_4a_soa_dedup<<<dim3(8, max_grid_u), 64, 0, e.stream>>>(
++    e.plan.moe_up(e.stream, N,
+         lw.moe_gu, e.d_n_uniq, e.d_ue, e.d_uo, e.d_uc, e.d_pt, (const int4 *) e.d_xq8, e.d_xsc, e.d_hmid);
+     k_quma_moe_mid_fwht_quant_pad<<<dim3(2, N * 8), 256, 0, e.stream>>>(e.d_hmid, e.d_signs_mid, e.d_hq8p, e.d_hsc, e.moe_dn_scale);
+     e.plan.moe_down(e.stream, N, e.d_lut125, lw.moe_dn, e.d_n_uniq, e.d_ue, e.d_uo, e.d_uc, e.d_pt, e.d_pw,
+diff --git a/engine/quma_gfx11_plan.cuh b/engine/quma_gfx11_plan.cuh
+index dd927e3..e36dedc 100644
+--- a/engine/quma_gfx11_plan.cuh
++++ b/engine/quma_gfx11_plan.cuh
+@@ -1,6 +1,7 @@
+ #pragma once
+ // SPDX-License-Identifier: LicenseRef-MITNC-1.0
+ #include "quma_kernels.cuh"
++#include "quma_moe_reuse.cuh"
+ #include <cstring>
+ 
+ // Resolve once per engine, before graph capture. CLI and DLL must use the
+@@ -110,10 +111,20 @@ public:
+             k_quma_router_topk_dedup<false><<<1, 256, 0, stream>>>(args..., n);
+     }
+ 
++    template<typename... Args>
++    void moe_up(hipStream_t stream, int n, Args... args) const {
++        if (phoenix && n >= 3)
++            quma_gfx11::k_moe_gu_reuse<<<dim3(8, n * 8), 64, 0, stream>>>(args...);
++        else
++            k_quma_moe_gu_4a_soa_dedup<<<dim3(8, n * 8), 64, 0, stream>>>(args...);
++    }
++
+     // Two Wave32s per workgroup on gfx1103 and gfx1150; four on other targets.
+     template<typename... Args>
+     void moe_down(hipStream_t stream, int n, Args... args) const {
+-        if (strix_point || phoenix) {
++        if (phoenix && n >= 3) {
++            quma_gfx11::k_moe_down_reuse<<<dim3(2048 / 64, n * 8), 64, 0, stream>>>(args...);
++        } else if (strix_point || phoenix) {
+             k_quma_moe_dn_base5_soa_dedup<64><<<dim3(2048 / 64, n * 8), 64, 0, stream>>>(args...);
+         } else {
+             k_quma_moe_dn_base5_soa_dedup<128><<<dim3(2048 / 128, n * 8), 128, 0, stream>>>(args...);
+diff --git a/engine/quma_moe_reuse.cuh b/engine/quma_moe_reuse.cuh
+new file mode 100644
+index 0000000..51ff5d1
+--- /dev/null
++++ b/engine/quma_moe_reuse.cuh
+@@ -0,0 +1,175 @@
++#pragma once
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++#include "quma_kernels.cuh"
++#include <type_traits>
++
++namespace quma_gfx11 {
++
++// The router stores each expert's pairs contiguously. Load and unpack its
++// weights once for up to four pairs. A compile-time width for each tail
++// avoids reading an unused token or writing outside the expert's slice.
++template<class Run>
++static __device__ __forceinline__ void for_expert_tiles(int first, int count, Run run) {
++    while (count >= 4) {
++        run(std::integral_constant<int, 4>{}, first);
++        first += 4;
++        count -= 4;
++    }
++    if (count == 3) run(std::integral_constant<int, 3>{}, first);
++    if (count == 2) run(std::integral_constant<int, 2>{}, first);
++    if (count == 1) run(std::integral_constant<int, 1>{}, first);
++}
++
++static __global__ void __launch_bounds__(64)
++k_moe_gu_reuse(
++        const uint8_t * __restrict__ W_gu,
++        const int32_t * __restrict__ d_n_uniq,
++        const int32_t * __restrict__ uniq_exp_id,
++        const int32_t * __restrict__ uniq_pair_off,
++        const int32_t * __restrict__ uniq_pair_cnt,
++        const int32_t * __restrict__ pair_tok,
++        const int4    * __restrict__ X_q8,
++        const float   * __restrict__ X_sc256,
++        float         * __restrict__ H_mid) {
++    const int u_idx = blockIdx.y;
++    if (u_idx >= d_n_uniq[0]) return;
++    const int blk  = blockIdx.x * 2 + (threadIdx.x >> 5); // 0..15
++    const int lane = threadIdx.x & 31;
++    const int row  = blk * 32 + lane;
++
++    const int eid  = uniq_exp_id[u_idx];
++    const int p0   = uniq_pair_off[u_idx];
++    const int pcnt = uniq_pair_cnt[u_idx];
++
++    const uint8_t * base = W_gu + (size_t) eid * QUMA_GU_SOA_EX_BYTES;
++    const uint4 * g_qs = (const uint4 *) base + ((size_t)(blk * 2 + 0) * 32) * 32 + lane;
++    const uint4 * u_qs = (const uint4 *) base + ((size_t)(blk * 2 + 1) * 32) * 32 + lane;
++    const half  * g_sc = (const half  *)(base + QUMA_GU_SOA_QS_BYTES) + (size_t)(blk * 2 + 0) * 8 * 32 + lane;
++    const half  * u_sc = (const half  *)(base + QUMA_GU_SOA_QS_BYTES) + (size_t)(blk * 2 + 1) * 8 * 32 + lane;
++
++    for_expert_tiles(p0, pcnt, [&](auto width, int pair) __attribute__((always_inline)) {
++        constexpr int T = decltype(width)::value;
++        int tok[T];
++        float vg[T] = {}, vu[T] = {};
++        #pragma unroll
++        for (int t = 0; t < T; ++t) tok[t] = pair_tok[pair + t];
++        #pragma unroll 1
++        for (int g = 0; g < 8; ++g) {
++            const float dg = __half2float(g_sc[g * 32]);
++            const float du = __half2float(u_sc[g * 32]);
++            int sg[T] = {}, su[T] = {};
++            #pragma unroll 1
++            for (int c = 0; c < 4; ++c) {
++                const uint4 qg = quma_nt_load_u4(g_qs + (g * 4 + c) * 32);
++                const uint4 qu = quma_nt_load_u4(u_qs + (g * 4 + c) * 32);
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const uint32_t a = j == 0 ? qg.x : j == 1 ? qg.y : j == 2 ? qg.z : qg.w;
++                    const uint32_t b = j == 0 ? qu.x : j == 1 ? qu.y : j == 2 ? qu.z : qu.w;
++                    int4 x[T];
++                    #pragma unroll
++                    for (int t = 0; t < T; ++t)
++                        x[t] = X_q8[tok[t] * 128 + g * 16 + c * 4 + j];
++                    #pragma unroll
++                    for (int l = 0; l < 4; ++l) {
++                        const uint32_t gate = quma_perm_lloyd4(a >> (8 * l));
++                        const uint32_t up = quma_perm_lloyd4(b >> (8 * l));
++                        #pragma unroll
++                        for (int t = 0; t < T; ++t) {
++                            const int v = l == 0 ? x[t].x : l == 1 ? x[t].y : l == 2 ? x[t].z : x[t].w;
++                            sg[t] = quma_sdot4(gate, v, sg[t]);
++                            su[t] = quma_sdot4(up, v, su[t]);
++                        }
++                    }
++                    __builtin_amdgcn_sched_barrier(0);
++                }
++            }
++            #pragma unroll
++            for (int t = 0; t < T; ++t) {
++                const float s = X_sc256[tok[t] * 8 + g];
++                vg[t] += dg * s * (float) sg[t];
++                vu[t] += du * s * (float) su[t];
++            }
++        }
++        #pragma unroll
++        for (int t = 0; t < T; ++t)
++            H_mid[(pair + t) * 512 + row] = quma_silu(vg[t]) * vu[t];
++    });
++}
++
++static __global__ void __launch_bounds__(64)
++k_moe_down_reuse(
++        const uint32_t * __restrict__ lut125,
++        const uint8_t  * __restrict__ W_dn,
++        const int32_t  * __restrict__ d_n_uniq,
++        const int32_t  * __restrict__ uniq_exp_id,
++        const int32_t  * __restrict__ uniq_pair_off,
++        const int32_t  * __restrict__ uniq_pair_cnt,
++        const int32_t  * __restrict__ pair_tok,
++        const float    * __restrict__ pair_w,
++        const int32_t  * __restrict__ H_q8_pad,
++        const float    * __restrict__ H_sc,
++        float          * __restrict__ Y_out) {
++
++    // Uniform per block: inactive experts never need a lookup table.
++    const int u_idx = blockIdx.y;
++    if (u_idx >= d_n_uniq[0]) return;
++    __shared__ uint32_t s_lut[128];
++    for (int j = threadIdx.x; j < 128; j += 64) s_lut[j] = lut125[j];
++    __syncthreads();
++
++    const int blk  = blockIdx.x * (2) + (threadIdx.x >> 5); // 0..63
++    const int lane = threadIdx.x & 31;
++    const int row  = blk * 32 + lane;
++
++    const int eid  = uniq_exp_id[u_idx];
++    const int p0   = uniq_pair_off[u_idx];
++    const int pcnt = uniq_pair_cnt[u_idx];
++
++    const uint8_t  * base = W_dn + (size_t) eid * QUMA_DN_SOA_EX_BYTES;
++    const uint64_t * qs   = (const uint64_t *) base + (size_t) blk * 20 * 32 + lane;
++    const half     * sc   = (const half     *)(base + QUMA_DN_SOA_QS_BYTES) + (size_t) blk * 2 * 32 + lane;
++
++    for_expert_tiles(p0, pcnt, [&](auto width, int p) __attribute__((always_inline)) {
++        constexpr int T = decltype(width)::value;
++        float acc[T] = {};
++        // A 64-bit word contains nine Base-5 triplets. Decode once for all T inputs.
++        const int32_t * x = H_q8_pad + (size_t) p * 140;
++        #pragma unroll 1
++        for (int grp = 0; grp < 2; ++grp) {
++            const float dw = __half2float(sc[grp * 32]);
++            int sums[T] = {};
++            #pragma unroll 5
++            for (int u = 0; u < 10; ++u) {
++                const uint64_t v = __builtin_nontemporal_load(qs + (grp * 10 + u) * 32);
++                unsigned c[9];
++                #pragma unroll
++                for (int j = 0; j < 9; ++j) c[j] = s_lut[(v >> (7 * j)) & 127u];
++                unsigned w[7];
++                #pragma unroll
++                for (int b = 0; b < 2; ++b) {
++                    const unsigned * a = c + 4 * b;
++                    w[3 * b]   = (a[0] & 0x00ffffffu) | (a[1] << 24);
++                    w[3 * b + 1] = ((a[1] >> 8) & 0x0000ffffu) | (a[2] << 16);
++                    w[3 * b + 2] = ((a[2] >> 16) & 0xffu) | (a[3] << 8);
++                }
++                w[6] = c[8] & 0x00ffffffu;
++                #pragma unroll
++                for (int t = 0; t < T; ++t) {
++                    const int32_t * a = x + t * 140 + grp * 70 + u * 7;
++                    #pragma unroll
++                    for (int j = 0; j < 7; ++j)
++                        sums[t] = quma_sdot4(w[j], a[j], sums[t]);
++                }
++            }
++            #pragma unroll
++            for (int t = 0; t < T; ++t)
++                acc[t] += dw * H_sc[(size_t) (p + t) * 2 + grp] * (float) sums[t];
++        }
++        #pragma unroll
++        for (int t = 0; t < T; ++t)
++            Y_out[(size_t) (p + t) * 2048 + row] = pair_w[p + t] * acc[t];
++    });
++}
++
++} // namespace quma_gfx11
+diff --git a/engine/tests/README.md b/engine/tests/README.md
+index 0527644..9d828ad 100644
+--- a/engine/tests/README.md
++++ b/engine/tests/README.md
+@@ -4,8 +4,12 @@
+ 
+ Full 16-token prompt tiles use a single projection with 128 threads for wide matrices and 64 for the output projection. Intermediate tiles can reuse graph slot 16. Shorter tiles use the generic projection. Phoenix uses the two-wave Base5 down projection and striped vocabulary scan described below. Its Gate/Up path expands a packed byte into four two-bit selectors with two masked multiplies. No model repacking is required.
+ 
++For batches of three or more tokens, Phoenix reuses each unpacked Gate/Up and Base5 Down weight across up to four tokens routed to the same expert. Each expert's final group uses the exact remaining width. Batches of one or two tokens keep the previous kernels.
++
+ Run the plan test with --offload-arch=gfx1103 to exercise the Phoenix device code. It checks every packed byte, compares the Phoenix plan with the generic dispatch, and also exercises the Strix Point plan.
+ 
++Build `engine/tests/test_moe_reuse.cu` with the same HIP flags as the plan test and target gfx1103. It compares both projections byte for byte against the original kernels on 256 synthetic routes, covering batch sizes 1 through 16, fully shared experts, disjoint experts and partial overlap.
++
+ ## What changes on Strix Point
+ 
+ The launch plan lives in `engine/quma_gfx11_plan.cuh`. Both the CLI and DLL select it once from the HIP device architecture. It reuses the existing Qwen4 weights, W4A8 kernel and C ABI.
+diff --git a/engine/tests/test_moe_reuse.cu b/engine/tests/test_moe_reuse.cu
+new file mode 100644
+index 0000000..002dbea
+--- /dev/null
++++ b/engine/tests/test_moe_reuse.cu
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Synthetic weights and valid top-8 routes. Run on one GPU without a model.
++#include "../quma_gfx11_plan.cuh"
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++static void check(hipError_t rc) {
++    if (rc != hipSuccess) {
++        std::fprintf(stderr, "%s\n", hipGetErrorString(rc));
++        std::exit(1);
++    }
++}
++
++template<class T>
++static T * upload(const std::vector<T> & v) {
++    T * dst;
++    check(hipMalloc(&dst, v.size() * sizeof(T)));
++    check(hipMemcpy(dst, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice));
++    return dst;
++}
++
++int main() {
++    const auto phoenix = QumaGfx11Plan::for_device("gfx1103:xnack-");
++    std::mt19937 rng(1103);
++    auto weights = [&](size_t size, size_t packed) {
++        std::vector<uint8_t> w(256 * size);
++        for (size_t i = 0; i < w.size(); ++i)
++            w[i] = (i % size < packed) ? rng() : 0x11 + rng() % 24;
++        return upload(w);
++    };
++    auto gu = weights(QUMA_GU_SOA_EX_BYTES, QUMA_GU_SOA_QS_BYTES);
++    auto dn = weights(QUMA_DN_SOA_EX_BYTES, QUMA_DN_SOA_QS_BYTES);
++    std::vector<uint32_t> lut(128);
++    for (uint32_t & v : lut) v = rng() & 0x00ffffff;
++    auto table = upload(lut);
++    std::vector<int32_t> q(128 * 140);
++    for (int32_t & v : q) v = int32_t(rng());
++    auto input = upload(q);
++    std::vector<float> scales(256), probs(128);
++    for (float & v : scales) v = (1 + rng() % 128) / 8192.f;
++    for (float & v : probs) v = (1 + rng() % 128) / 1024.f;
++    auto sc = upload(scales);
++    auto pw = upload(probs);
++    auto out = upload(std::vector<float>(128 * 2048));
++    auto metadata = upload(std::vector<int32_t>(1 + 4 * 128));
++    auto ids = metadata + 1, offsets = ids + 128, counts = offsets + 128, tokens = counts + 128;
++
++    for (int n = 1; n <= 16; ++n) {
++        for (int trial = 0; trial < 16; ++trial) {
++            // Include fully shared, disjoint and partially shared assignments.
++            std::vector<int> pairs[256];
++            for (int t = 0; t < n; ++t) {
++                const int first = trial == 0 ? 248 : trial == 1 ? 8 * t : int(rng() % (trial * 8));
++                for (int k = 0; k < 8; ++k) pairs[first + k].push_back(t);
++            }
++            std::vector<int32_t> data(1 + 4 * 128, -1);
++            int experts = 0, pos = 0;
++            for (int e = 0; e < 256; ++e) {
++                if (pairs[e].empty()) continue;
++                data[1 + experts] = e;
++                data[129 + experts] = pos;
++                data[257 + experts++] = int(pairs[e].size());
++                for (int t : pairs[e]) data[385 + pos++] = t;
++            }
++            data[0] = experts;
++            check(hipMemcpy(metadata, data.data(), data.size() * sizeof(int32_t), hipMemcpyHostToDevice));
++            for (bool down : {false, true}) {
++                const size_t len = (down ? 2048 : 512) * 8 * n;
++                std::vector<float> a(len), b(len);
++                for (bool tuned : {false, true}) {
++                    check(hipMemset(out, tuned ? 0xff : 0, len * sizeof(float)));
++                    if (down) {
++                        if (tuned)
++                            phoenix.moe_down(nullptr, n, table, dn, metadata, ids, offsets, counts,
++                                             tokens, pw, input, sc, out);
++                        else
++                            k_quma_moe_dn_base5_soa_dedup<64><<<dim3(32, 8 * n), 64>>>(
++                                table, dn, metadata, ids, offsets, counts, tokens, pw, input, sc, out);
++                    } else {
++                        auto x = reinterpret_cast<const int4 *>(input);
++                        if (tuned)
++                            phoenix.moe_up(nullptr, n, gu, metadata, ids, offsets, counts, tokens, x, sc, out);
++                        else
++                            k_quma_moe_gu_4a_soa_dedup<<<dim3(8, 8 * n), 64>>>(
++                                gu, metadata, ids, offsets, counts, tokens, x, sc, out);
++                    }
++                    check(hipGetLastError());
++                    check(hipMemcpy((tuned ? b : a).data(), out, len * sizeof(float), hipMemcpyDeviceToHost));
++                }
++                if (std::memcmp(a.data(), b.data(), len * sizeof(float))) {
++                    std::fprintf(stderr, "MoE parity failed n=%d trial=%d down=%d\n", n, trial, down);
++                    return 2;
++                }
++            }
++        }
++    }
++    for (void * p : std::vector<void *>{gu, dn, table, input, sc, pw, out, metadata}) check(hipFree(p));
++    std::puts("MoE gate/up and down parity passed for 256 routes");
++}
