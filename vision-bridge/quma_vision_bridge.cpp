@@ -3,6 +3,7 @@
 // 依赖：llama-b13526 的 mtmd.dll / llama.dll / ggml.dll + mmproj-BF16.gguf + Qwen4 vocab-only GGUF
 #include <cstdio>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -198,8 +199,23 @@ QV_API void qv_destroy(QumaVisionCtx * c) {
 }
 
 // 返回 0 成功；-1 参数/解码错误；-2 tokenize 错误；-3 编码错误；-4 无图像 chunk
+// 与 qv_encode_image 相同，但额外返回视觉 token 网格 (nx, ny)，供 M-RoPE 3D 位置编码使用
+QV_API int32_t qv_encode_image_grid(QumaVisionCtx * c, const unsigned char * bytes, int32_t len,
+                                    float ** out_embd, int32_t * out_n_rows,
+                                    int32_t * out_nx, int32_t * out_ny);
+
 QV_API int32_t qv_encode_image(QumaVisionCtx * c, const unsigned char * bytes, int32_t len,
                                float ** out_embd, int32_t * out_n_rows) {
+    int32_t nx = 0, ny = 0;
+    return qv_encode_image_grid(c, bytes, len, out_embd, out_n_rows, &nx, &ny);
+}
+
+QV_API int32_t qv_encode_image_grid(QumaVisionCtx * c, const unsigned char * bytes, int32_t len,
+                                    float ** out_embd, int32_t * out_n_rows,
+                                    int32_t * out_nx, int32_t * out_ny) {
+    if (out_nx) *out_nx = 0;
+    if (out_ny) *out_ny = 0;
+
     if (!c || !bytes || len <= 0 || !out_embd || !out_n_rows) return -1;
     std::lock_guard<std::mutex> lk(c->mtx);
 
@@ -241,6 +257,26 @@ QV_API int32_t qv_encode_image(QumaVisionCtx * c, const unsigned char * bytes, i
     c->mtmd_bitmap_free(bmp);
     if (rc != 0) return rc;
 
+    // 由 n_vis 与原始宽高比还原视觉网格 (nx, ny)：n_vis = nx * ny。
+    // 取最接近 sqrt(n_vis) 的因子对；再用原图宽/高方向决定 W 与 H。
+    if (out_nx || out_ny) {
+        int32_t best_a = 1, best_b = (int32_t) n_vis;
+        double best_diff = 1e30;
+        for (int32_t a = 1; (int64_t) a * a <= (int64_t) n_vis; ++a) {
+            if (n_vis % a != 0) continue;
+            int32_t b = (int32_t) n_vis / a;
+            double diff = std::fabs((double) b - std::sqrt((double) n_vis));
+            if (diff < best_diff) {
+                best_diff = diff;
+                best_a = a;
+                best_b = b;
+            }
+        }
+        int32_t nx = (w >= h) ? best_b : best_a;
+        int32_t ny = (w >= h) ? best_a : best_b;
+        if (out_nx) *out_nx = nx;
+        if (out_ny) *out_ny = ny;
+    }
     float * buf = (float *) malloc((size_t) n_vis * 2048 * sizeof(float));
     if (!buf) return -1;
     memcpy(buf, vis.data(), (size_t) n_vis * 2048 * sizeof(float));
