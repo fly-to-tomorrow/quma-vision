@@ -1,0 +1,57 @@
+﻿diff --git "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\engine\\quma_kernels.cuh" "b/D:\\AI\\environment\\Quma\\src_v12\\engine\\quma_kernels.cuh"
+index ebc3dc1..bf1b6b7 100644
+--- "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\engine\\quma_kernels.cuh"
++++ "b/D:\\AI\\environment\\Quma\\src_v12\\engine\\quma_kernels.cuh"
+@@ -2037,7 +2037,7 @@ k_quma_attn_prep_imrope_kv(
+         const float   * __restrict__ qkv,      // [N, 9216]
+         const float   * __restrict__ q_norm,   // [256] (+1 folded)
+         const float   * __restrict__ k_norm,   // [256] (+1 folded)
+-        const int32_t * __restrict__ pos,      // [N]
++        const int32_t * __restrict__ pos3,     // [N, 3] interleaved M-RoPE positions (t,h,w)
+         const int32_t * __restrict__ d_kv_len, // [1] GPU-resident kv_write_off (hipGraph-safe!)
+         float         * __restrict__ q_out,    // [N, 16, 256]
+         half          * __restrict__ k_cache,  // [max_ctx, 2, 256]
+@@ -2046,12 +2046,22 @@ k_quma_attn_prep_imrope_kv(
+     const int b   = blockIdx.x; // 0..15 = Q, 16..17 = K/V
+     const int tok = blockIdx.y;
+     const int tid = threadIdx.x; // 0..255
+-    const int p   = pos[tok];
++    const int t_pos = pos3[tok * 3 + 0];
++    const int h_pos = pos3[tok * 3 + 1];
++    const int w_pos = pos3[tok * 3 + 2];
+     const int kv_write_off = d_kv_len[0];
+ 
+     __shared__ float s_buf[256];
+     __shared__ float s_w[8];
+ 
++    // Qwen4 official recomposition_frequencies: 64 dims = 32 pairs, interleaved sections [11,11,10]
++    // pair p: (p % 3 == 0) -> T, 1 -> H, 2 -> W; freq = theta^(-2p/64)
++    auto mrope_angle = [&](int pair) {
++        const int p = (pair % 3 == 0) ? t_pos : (pair % 3 == 1 ? h_pos : w_pos);
++        const float freq = powf(rope_theta, -2.0f * (float) pair / 64.0f);
++        return (float) p * freq;
++    };
++
+     if (b < 16) {
+         const float * src = qkv + (size_t) tok * 9216 + b * 512; // first 256 = Q, next 256 = gate!
+         const float v = src[tid];
+@@ -2064,8 +2074,7 @@ k_quma_attn_prep_imrope_kv(
+         float out_v = s_buf[tid];
+         if (tid < 64) {
+             const int pair = tid & 31;
+-            const float freq = powf(rope_theta, -2.0f * (float) pair / 64.0f);
+-            const float ang  = (float) p * freq;
++            const float ang  = mrope_angle(pair);
+             float s, c; sincosf(ang, &s, &c);
+             const float x0 = s_buf[pair], x1 = s_buf[pair + 32];
+             out_v = (tid < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+@@ -2085,8 +2094,7 @@ k_quma_attn_prep_imrope_kv(
+         float out_k = s_buf[tid];
+         if (tid < 64) {
+             const int pair = tid & 31;
+-            const float freq = powf(rope_theta, -2.0f * (float) pair / 64.0f);
+-            const float ang  = (float) p * freq;
++            const float ang  = mrope_angle(pair);
+             float s, c; sincosf(ang, &s, &c);
+             const float x0 = s_buf[pair], x1 = s_buf[pair + 32];
+             out_k = (tid < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
