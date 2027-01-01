@@ -1,0 +1,91 @@
+﻿diff --git "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\engine\\quma_engine.cu" "b/D:\\AI\\environment\\Quma\\src_v12\\engine\\quma_engine.cu"
+index 687fa4a..f3249d9 100644
+--- "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\engine\\quma_engine.cu"
++++ "b/D:\\AI\\environment\\Quma\\src_v12\\engine\\quma_engine.cu"
+@@ -170,7 +170,7 @@ struct QumaEngine {
+     float    * d_moe_pairs = nullptr; // [N*8, 2048] deterministic L2-resident pair buffer (1 MiB)
+     float      moe_gu_scale = 1.0f;
+     float      moe_dn_scale = 1.0f;
+-    int32_t  * d_pos = nullptr;       // [N]
++    int32_t  * d_pos = nullptr;       // [N,3] interleaved M-RoPE (t,h,w)
+     int32_t  * d_kv_len = nullptr;    // [kv_len, pending GDN updates]
+     uint64_t * d_tmask = nullptr;     // [N]
+     int32_t  * d_parent = nullptr;    // [N] tree parent indices for verify!
+@@ -435,7 +435,7 @@ struct QumaEngine {
+         d_pt        = (int32_t *) sc_alloc((size_t) max_n * 8 * 4);
+         d_tpid      = (int32_t *) sc_alloc((size_t) max_n * 8 * 4);
+         d_pw        = (float   *) sc_alloc((size_t) max_n * 8 * 4);
+-        d_pos       = (int32_t *) sc_alloc((size_t) max_n * 4);
++        d_pos       = (int32_t *) sc_alloc((size_t) max_n * 3 * 4);
+         d_kv_len    = (int32_t *) sc_alloc(16);
+         d_tmask     = (uint64_t *) sc_alloc((size_t) max_n * 8);
+         d_parent    = (int32_t *) sc_alloc((size_t) max_n * 4);
+@@ -476,7 +476,7 @@ struct QumaEngine {
+ 
+         quma_check(hipHostMalloc(&h_embd_pin,  (size_t) max_n * 2048 * 4, hipHostMallocDefault), "pin embd");
+         quma_check(hipHostMalloc(&h_ple_pin,   (size_t) max_n * 2048 * 4, hipHostMallocDefault), "pin ple");
+-        quma_check(hipHostMalloc(&h_pos_pin,   (size_t) max_n * 4,        hipHostMallocDefault), "pin pos");
++        quma_check(hipHostMalloc(&h_pos_pin,   (size_t) max_n * 3 * 4,    hipHostMallocDefault), "pin pos");
+         quma_check(hipHostMalloc(&h_kv_pin,    16,                        hipHostMallocDefault), "pin kv");
+         quma_check(hipHostMalloc(&h_top1_pin,  (size_t) max_n * 4,        hipHostMallocDefault), "pin top1");
+         quma_check(hipHostMalloc(&h_tmask_pin, (size_t) max_n * 8,        hipHostMallocDefault), "pin tmask");
+@@ -516,7 +516,9 @@ struct QumaEngine {
+         const int N = tree.N;
+         auto tio0 = std::chrono::steady_clock::now();
+         for (int t = 0; t < N; ++t) {
+-            h_pos_pin[t]   = kv_len + tree.depth[t];
++            h_pos_pin[t * 3 + 0] = kv_len + tree.depth[t];
++            h_pos_pin[t * 3 + 1] = kv_len + tree.depth[t];
++            h_pos_pin[t * 3 + 2] = kv_len + tree.depth[t];
+             h_par_pin[t]   = tree.parent[t];
+             h_tmask_pin[t] = tree.mask[t];
+             read_tok_embd_row(tree.tokens[t], h_embd_pin + (size_t) t * 2048);
+@@ -533,7 +535,7 @@ struct QumaEngine {
+ 
+         quma_check(hipMemcpyAsync(d_embd,      h_embd_pin,  (size_t) N * 2048 * 4, hipMemcpyHostToDevice, stream), "embd");
+         quma_check(hipMemcpyAsync(d_ple_emb,   h_ple_pin,   (size_t) N * 2048 * 4, hipMemcpyHostToDevice, stream), "ple");
+-        quma_check(hipMemcpyAsync(d_pos,       h_pos_pin,   (size_t) N * 4,        hipMemcpyHostToDevice, stream), "pos");
++        quma_check(hipMemcpyAsync(d_pos,       h_pos_pin,   (size_t) N * 3 * 4,    hipMemcpyHostToDevice, stream), "pos");
+         quma_check(hipMemcpyAsync(d_parent,    h_par_pin,   (size_t) N * 4,        hipMemcpyHostToDevice, stream), "par");
+         quma_check(hipMemcpyAsync(d_tmask,     h_tmask_pin, (size_t) N * 8,        hipMemcpyHostToDevice, stream), "tmask");
+         quma_check(hipMemcpyAsync(d_dfs_ops,   h_dfs_pin,   (size_t) tree.dfs_n_ops * 4, hipMemcpyHostToDevice, stream), "dfs");
+@@ -596,7 +598,9 @@ struct QumaEngine {
+                              quma_gfx11::GdnUpdates * updates = nullptr) {
+         auto tio0 = std::chrono::steady_clock::now();
+         for (int t = 0; t < N; ++t) {
+-            h_pos_pin[t] = kv_len + t;
++            h_pos_pin[t * 3 + 0] = kv_len + t;
++            h_pos_pin[t * 3 + 1] = kv_len + t;
++            h_pos_pin[t * 3 + 2] = kv_len + t;
+             read_tok_embd_row(tokens[t], h_embd_pin + (size_t) t * 2048);
+         }
+         if (!ple_reader.read_batch_ple(hdr, tokens, N, last_tok[0], last_tok[1], h_ple_pin)) {
+@@ -609,7 +613,7 @@ struct QumaEngine {
+         h_kv_pin[1] = updates && plan.fuse_decode(N, false) ? updates->next() : -1;
+         quma_check(hipMemcpyAsync(d_embd, h_embd_pin, (size_t) N * 2048 * 4, hipMemcpyHostToDevice, stream), "embd");
+         quma_check(hipMemcpyAsync(d_ple_emb, h_ple_pin, (size_t) N * 2048 * 4, hipMemcpyHostToDevice, stream), "ple");
+-        quma_check(hipMemcpyAsync(d_pos, h_pos_pin, (size_t) N * 4, hipMemcpyHostToDevice, stream), "pos");
++        quma_check(hipMemcpyAsync(d_pos, h_pos_pin, (size_t) N * 3 * 4, hipMemcpyHostToDevice, stream), "pos");
+         quma_check(hipMemcpyAsync(d_kv_len, h_kv_pin, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream), "kvlen");
+ 
+         hipGraphExec_t * g_slot = (N <= 16) ? &graph_exec[N]
+@@ -775,7 +779,9 @@ struct QumaEngine {
+ 
+             int N = (int) std::min<size_t>(16, toks.size());
+             for (int t = 0; t < N; ++t) {
+-                h_pos_pin[t] = t;
++                h_pos_pin[t * 3 + 0] = t;
++                h_pos_pin[t * 3 + 1] = t;
++                h_pos_pin[t * 3 + 2] = t;
+                 read_tok_embd_row(toks[t], h_embd_pin + (size_t) t * 2048);
+             }
+             if (!ple_reader.read_batch_ple(hdr, toks.data(), N, -1, -1, h_ple_pin)) {
+@@ -784,7 +790,7 @@ struct QumaEngine {
+             h_kv_pin[0] = 0;
+             hipMemcpy(d_embd, h_embd_pin, (size_t) N * 2048 * 4, hipMemcpyHostToDevice);
+             hipMemcpy(d_ple_emb, h_ple_pin, (size_t) N * 2048 * 4, hipMemcpyHostToDevice);
+-            hipMemcpy(d_pos, h_pos_pin, (size_t) N * 4, hipMemcpyHostToDevice);
++            hipMemcpy(d_pos, h_pos_pin, (size_t) N * 3 * 4, hipMemcpyHostToDevice);
+             hipMemcpy(d_kv_len, h_kv_pin, 4, hipMemcpyHostToDevice);
+ 
+             auto snap = [&](const std::string & tag, const float * d_ptr, int cnt) {
