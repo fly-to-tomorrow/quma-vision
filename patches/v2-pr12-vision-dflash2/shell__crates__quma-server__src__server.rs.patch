@@ -1,0 +1,541 @@
+﻿diff --git "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\shell\\crates\\quma-server\\src\\server.rs" "b/D:\\AI\\environment\\Quma\\src\\shell\\crates\\quma-server\\src\\server.rs"
+index 9cbf416..faacd66 100644
+--- "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\shell\\crates\\quma-server\\src\\server.rs"
++++ "b/D:\\AI\\environment\\Quma\\src\\shell\\crates\\quma-server\\src\\server.rs"
+@@ -3,6 +3,7 @@
+ //! `/v1/chat/completions`, `/v1/quma/reset`).
+ 
+ use crate::stream::{ParsedToolCall, StreamDelta};
++use crate::vision::{VisionBridge, VISION_DIM};
+ use crate::tokenizer::{
+     encode_qwen4_chat, normalize_thinking_controls, ChatMessage, Qwen4ChatOptions, Qwen4Tokenizer,
+ };
+@@ -12,6 +13,106 @@ use axum::extract::{Path as AxumPath, Query, State};
+ use axum::http::{HeaderValue, StatusCode};
+ use axum::response::sse::{Event, KeepAlive, Sse};
+ use axum::response::{IntoResponse, Response};
++/// 按 Qwen4 默认 2 fps 抽帧，两帧一组调用 mtmd 编码，控制总视觉 token 预算。
++fn encode_video_bytes(
++    vision: &VisionBridge,
++    bytes: &[u8],
++    fps: f32,
++    max_tokens: usize,
++) -> Result<(Vec<f32>, Vec<i32>, usize, Vec<(String, usize)>), String> {
++    let ff = r"D:\AI\environment\FaceFusion\bin\ffmpeg.exe";
++    let ffprobe = r"D:\AI\environment\FaceFusion\bin\ffprobe.exe";
++    if !std::path::Path::new(ff).is_file() || !std::path::Path::new(ffprobe).is_file() {
++        return Err("找不到视频解码器 ffmpeg/ffprobe（D:\\AI\\environment\\FaceFusion\\bin）".into());
++    }
++    if bytes.len() > 256 * 1024 * 1024 {
++        return Err(format!("视频文件过大 ({} bytes, max 256 MiB)", bytes.len()));
++    }
++    // 通过系统临时文件交给 ffprobe/ffmpeg（避免 Windows 命名管道协议兼容问题）。
++    let tmp_dir = std::env::temp_dir().join(format!("quma_video_{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&tmp_dir);
++    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时视频目录失败: {e}"))?;
++    let tmp_video = tmp_dir.join("input.mp4");
++    std::fs::write(&tmp_video, bytes).map_err(|e| format!("写入临时视频失败: {e}"))?;
++
++    let probe_out = std::process::Command::new(ffprobe)
++        .arg("-v").arg("error")
++        .arg("-select_streams").arg("v:0")
++        .arg("-show_entries").arg("stream=width,height,r_frame_rate,duration")
++        .arg("-of").arg("csv=p=0:s=,")
++        .arg("-i").arg(&tmp_video)
++        .output()
++        .map_err(|e| format!("启动 ffprobe 失败: {e}"))?;
++    if !probe_out.status.success() {
++        let _ = std::fs::remove_dir_all(&tmp_dir);
++        return Err(format!("ffprobe 失败: {}", String::from_utf8_lossy(&probe_out.stderr).trim()));
++    }
++    let line = String::from_utf8_lossy(&probe_out.stdout).trim().to_string();
++    let fields: Vec<&str> = line.split(',').collect();
++    if fields.len() < 4 {
++        let _ = std::fs::remove_dir_all(&tmp_dir);
++        return Err(format!("无法解析 ffprobe 输出: {line}"));
++    }
++    let src_w: f64 = fields[0].parse().map_err(|_| "ffprobe width 无效".to_string())?;
++    let src_h: f64 = fields[1].parse().map_err(|_| "ffprobe height 无效".to_string())?;
++    let duration: f64 = fields[3].parse().unwrap_or(0.0);
++    let max_frames = ((duration * fps as f64).ceil() as usize).max(2);
++    let n_frames_raw = max_frames.min(768);
++    let n_pairs = (n_frames_raw + 1) / 2;
++    let mut w = (src_w.round() as usize).max(32);
++    let mut h = (src_h.round() as usize).max(32);
++    let max_per_pair = (max_tokens / n_pairs.max(1)).max(64);
++    let mut tokens_per_pair = (w / 32) * (h / 32);
++    if tokens_per_pair > max_per_pair {
++        let scale = ((max_per_pair as f64) / (tokens_per_pair as f64)).sqrt();
++        w = (((w as f64 * scale) / 32.0).floor() as usize * 32).max(128);
++        h = (((h as f64 * scale) / 32.0).floor() as usize * 32).max(96);
++        tokens_per_pair = (w / 32) * (h / 32);
++    }
++    let total_est = tokens_per_pair * n_pairs;
++    if total_est > max_tokens {
++        let _ = std::fs::remove_dir_all(&tmp_dir);
++        return Err(format!(
++            "视频视觉预算超限: 约 {total_est} tokens > {max_tokens}; 请降低 video_fps、时长或 max_video_tokens（当前估算 {n_pairs} 帧对 @ {w}x{h}）"
++        ));
++    }
++    let n_frames = if n_frames_raw % 2 == 0 { n_frames_raw } else { n_frames_raw + 1 };
++    let vf = format!("fps={fps},scale={w}:{h}:flags=bicubic");
++    let decoded = std::process::Command::new(ff)
++        .arg("-hide_banner").arg("-loglevel").arg("error")
++        .arg("-i").arg(&tmp_video)
++        .arg("-vf").arg(&vf)
++        .arg("-frames:v").arg(n_frames.to_string())
++        .arg("-f").arg("rawvideo").arg("-pix_fmt").arg("rgb24").arg("pipe:1")
++        .output()
++        .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
++    let _ = std::fs::remove_dir_all(&tmp_dir);
++    if !decoded.status.success() {
++        return Err(format!("ffmpeg 解码失败: {}", String::from_utf8_lossy(&decoded.stderr).trim()));
++    }
++    let frame_bytes = w * h * 3;
++    let actual_frames = decoded.stdout.len() / frame_bytes;
++    let actual_frames = if actual_frames % 2 == 0 { actual_frames } else { actual_frames + 1 };
++    if actual_frames < 2 {
++        return Err("视频未解出有效帧".into());
++    }
++    let mut rgb = decoded.stdout;
++    if rgb.len() < actual_frames * frame_bytes {
++        let have = rgb.len() / frame_bytes;
++        let last = rgb[(have - 1) * frame_bytes..have * frame_bytes].to_vec();
++        rgb.extend_from_slice(&last);
++    }
++    let (embd, pos3) = vision
++        .encode_video_pair(&rgb[..actual_frames * frame_bytes], actual_frames as i32, w as i32, h as i32)
++        .map_err(|e| format!("视觉编码失败: {e:#}"))?;
++    let rows = embd.len() / VISION_DIM;
++    let mut segments = Vec::new();
++    for p in 0..(actual_frames / 2) {
++        let t = ((2 * p) as f32 / fps) + (0.5 / fps);
++        segments.push((format!("<{t:.1} seconds>"), rows / (actual_frames / 2)));
++    }
++    Ok((embd, pos3, rows, segments))
++}
+ use axum::routing::{get, post};
+ use axum::{Json, Router};
+ use futures_util::Stream;
+@@ -56,6 +157,8 @@ pub struct AppState {
+     pub started_at: Instant,
+     pub created_ts: u64,
+     pub cors_allow_all: bool,
++    /// Quma-Vision 视觉桥（None = 纯文本模式）
++    pub vision: Option<Arc<VisionBridge>>,
+ }
+ 
+ /// Match an HTTP `Origin` header against configured patterns (e.g. `http://localhost:*`,
+@@ -235,6 +338,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
+         "greedy_locked": state.greedy_locked,
+         "allow_sampling": state.allow_sampling,
+         "default_reasoning_effort": state.preset.tokenizer_config.chat_protocol.default_reasoning_effort,
++        "vision": state.vision.is_some(),
+         "use_graph": state.use_graph,
+         "estimated_vram_gib": state.estimated_vram_gib,
+         "request_timeout_sec": state.request_timeout_sec,
+@@ -375,6 +479,10 @@ struct ChatCompletionRequest {
+     force_reset: bool,
+     #[serde(default)]
+     no_draft: bool,
++    #[serde(default)]
++    video_fps: Option<f32>,
++    #[serde(default)]
++    max_video_tokens: Option<usize>,
+ }
+ 
+ #[derive(Serialize)]
+@@ -560,6 +668,189 @@ fn validate_gen_request(
+     })
+ }
+ 
++/// 从 OpenAI messages 中按消息/part 顺序收集图片或视频 URL（与 tokenizer::render_content 的遍历顺序一致）。
++fn collect_media_urls(messages: &[ChatMessage], want_video: bool) -> Vec<String> {
++    let mut urls = Vec::new();
++    for m in messages {
++        let Some(Value::Array(parts)) = m.content.as_ref() else {
++            continue;
++        };
++        for part in parts {
++            let ptype = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
++            let is_target = if want_video {
++                ptype == "video_url" || ptype == "video"
++            } else {
++                ptype == "image_url" || ptype == "image"
++            };
++            if !is_target {
++                continue;
++            }
++            let url = if want_video {
++                part.get("video_url")
++                    .and_then(|v| {
++                        v.get("url")
++                            .and_then(|u| u.as_str())
++                            .or_else(|| v.as_str())
++                    })
++                    .or_else(|| part.get("video").and_then(|v| v.as_str()))
++                    .or_else(|| part.get("url").and_then(|v| v.as_str()))
++                    .unwrap_or("")
++            } else {
++                part.get("image_url")
++                    .and_then(|v| {
++                        v.get("url")
++                            .and_then(|u| u.as_str())
++                            .or_else(|| v.as_str())
++                    })
++                    .or_else(|| part.get("image").and_then(|v| v.as_str()))
++                    .or_else(|| part.get("url").and_then(|v| v.as_str()))
++                    .unwrap_or("")
++            };
++            urls.push(url.to_string());
++        }
++    }
++    urls
++}
++
++/// 解析图片源：base64 data URI、本地文件路径（支持 file:// 前缀）或公网 http(s) 图片 URL。
++/// 仅允许 http(s) 公网图片 URL，拒绝 localhost / 私网 IP / 内网域名。
++fn validate_public_http_url(s: &str) -> Result<(), String> {
++    let (scheme, rest) = if let Some(r) = s.strip_prefix("https://") {
++        ("https", r)
++    } else if let Some(r) = s.strip_prefix("http://") {
++        ("http", r)
++    } else {
++        return Err("unsupported image url scheme (expect http:// or https://)".into());
++    };
++    let _ = scheme;
++    let authority = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
++    if authority.is_empty() || authority.contains('@') {
++        return Err("invalid image url authority".into());
++    }
++    let host = if let Some(inner) = authority.strip_prefix('[') {
++        inner.split(']').next().unwrap_or("")
++    } else {
++        authority.split(':').next().unwrap_or("")
++    }.to_ascii_lowercase();
++    if host.is_empty() {
++        return Err("image url is missing host".into());
++    }
++    if host == "localhost" || host.ends_with(".localhost") || host == "localhost.localdomain" {
++        return Err("remote image_url localhost is not allowed".into());
++    }
++    let is_blocked_ip = |ip: std::net::IpAddr| -> bool {
++        match ip {
++            std::net::IpAddr::V4(v4) => {
++                v4.is_private() || v4.is_loopback() || v4.is_link_local()
++                    || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
++                    || (v4.octets()[0] == 100 && v4.octets()[1] >= 64 && v4.octets()[1] <= 127)
++            }
++            std::net::IpAddr::V6(v6) => {
++                v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
++                    || v6.is_unique_local() || v6.is_unicast_link_local()
++            }
++        }
++    };
++    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
++        if is_blocked_ip(ip) {
++            return Err(format!("remote image_url private/local IP is not allowed: {host}"));
++        }
++    } else if host == "metadata.google.internal" || host.ends_with(".internal") {
++        return Err(format!("remote image_url internal host is not allowed: {host}"));
++    }
++    Ok(())
++}
++
++/// 使用 Windows 自带 curl.exe 下载公网图片（无重定向、超时与大小限制）。
++async fn download_remote_image(src: &str) -> Result<Vec<u8>, String> {
++    const MAX_REMOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
++    validate_public_http_url(src)?;
++    let out = tokio::task::spawn_blocking({
++        let url = src.to_string();
++        move || std::process::Command::new("curl.exe")
++            .arg("-f")
++            .arg("-sS")
++            .arg("--max-time").arg("15")
++            .arg("--connect-timeout").arg("8")
++            .arg("--max-filesize").arg(MAX_REMOTE_IMAGE_BYTES.to_string())
++            .arg("--proto").arg("=http,https")
++            .arg("--url").arg(url)
++            .output()
++    })
++    .await
++    .map_err(|e| format!("remote image download task failed: {e}"))?
++    .map_err(|e| format!("failed to launch curl.exe: {e}"))?;
++    if !out.status.success() {
++        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
++        return Err(format!("failed to download remote image: {}", if err.is_empty() { out.status.to_string() } else { err }));
++    }
++    let bytes = out.stdout;
++    if bytes.len() > MAX_REMOTE_IMAGE_BYTES {
++        return Err(format!("remote image too large ({} bytes, max {MAX_REMOTE_IMAGE_BYTES})", bytes.len()));
++    }
++    if bytes.len() < 12 {
++        return Err("remote image body is too small".into());
++    }
++    let magic_ok = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
++        || (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
++        || bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
++        || (bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
++        || bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
++    if !magic_ok {
++        return Err("remote image content is not a recognized image (PNG/JPEG/GIF/WEBP/TIFF)".into());
++    }
++    Ok(bytes)
++}
++
++async fn decode_image_source(src: &str) -> Result<Vec<u8>, String> {
++    let s = src.trim();
++    if s.is_empty() {
++        return Err("image part is missing its url".into());
++    }
++    if let Some(rest) = s.strip_prefix("data:") {
++        let (meta, payload) = rest
++            .split_once(',')
++            .ok_or_else(|| "malformed data URI".to_string())?;
++        if !meta.to_ascii_lowercase().contains(";base64") {
++            return Err(format!("unsupported data URI (only base64 is supported): {meta}"));
++        }
++        use base64::Engine as _;
++        return base64::engine::general_purpose::STANDARD
++            .decode(payload.trim())
++            .map_err(|e| format!("base64 decode failed: {e}"));
++    }
++    if let Some(rest) = s.strip_prefix("file://") {
++        // 兼容 Windows file URI：file:///C:/a.png / file://C:/a.png -> C:/a.png；file://server/share/a.png -> \\server\share\a.png
++        let norm = rest.replace('/', "\\");
++        let p = if let Some(after) = norm.strip_prefix('\\') {
++            if after.len() >= 2 && after.as_bytes()[1] == b':' {
++                std::path::PathBuf::from(after)
++            } else if after.is_empty() {
++                std::path::PathBuf::from(&norm)
++            } else {
++                std::path::PathBuf::from(format!("\\\\{}", after.trim_start_matches('\\')))
++            }
++        } else if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
++            std::path::PathBuf::from(&norm)
++        } else {
++            std::path::PathBuf::from(format!("\\\\{}", norm))
++        };
++        if p.is_file() {
++            return std::fs::read(&p)
++                .map_err(|e| format!("failed to read image file '{}': {e}", p.display()));
++        }
++    }
++    let p = std::path::Path::new(s);
++    if p.is_file() {
++        return std::fs::read(p).map_err(|e| format!("failed to read image file '{}': {e}", p.display()));
++    }
++    if s.starts_with("http://") || s.starts_with("https://") {
++        return download_remote_image(s).await;
++    }
++    let preview: String = s.chars().take(64).collect();
++    Err(format!("unrecognized image source (expect base64 data URI or local file path): {preview}"))
++}
++
+ async fn chat_completions_handler(
+     State(state): State<AppState>,
+     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
+@@ -626,6 +917,172 @@ async fn chat_completions_handler(
+         req.tools.as_deref()
+     };
+ 
++    // 收集并按序编码所有图片：得到每图视觉 token 数与拼接后的视觉向量
++    let image_urls = collect_media_urls(&req.messages, false);
++    let mut image_token_counts: Vec<usize> = Vec::new();
++    let mut vision_embd: Vec<f32> = Vec::new();
++    let mut vision_rows: i32 = 0;
++    let mut vision_pos3: Vec<i32> = Vec::new(); // 每个视觉行 (t,h,w)
++    if !image_urls.is_empty() {
++        let Some(vision) = state.vision.clone() else {
++            return openai_error(
++                StatusCode::SERVICE_UNAVAILABLE,
++                "server_error",
++                "vision_unavailable",
++                "Quma-Vision is not enabled on this server (missing bridge dll / mmproj / vocab gguf); image requests are rejected. Start without --no-vision and verify vision resources.",
++            );
++        };
++        let mut decoded: Vec<Vec<u8>> = Vec::with_capacity(image_urls.len());
++        for (i, u) in image_urls.iter().enumerate() {
++            match decode_image_source(u).await {
++                Ok(b) => decoded.push(b),
++                Err(e) => {
++                    return openai_error(
++                        StatusCode::BAD_REQUEST,
++                        "invalid_request_error",
++                        "invalid_image",
++                        format!("image #{}: {e}", i + 1),
++                    );
++                }
++            }
++        }
++        let encoded: Vec<(Vec<f32>, usize, usize, usize)> =
++            match tokio::task::spawn_blocking(move || -> Result<Vec<(Vec<f32>, usize, usize, usize)>, String> {
++                let mut out = Vec::with_capacity(decoded.len());
++                for (i, bytes) in decoded.into_iter().enumerate() {
++                    match vision.encode_image(&bytes) {
++                        Ok(v) => out.push(v),
++                        Err(e) => return Err(format!("image #{}: {e}", i + 1)),
++                    }
++                }
++                Ok(out)
++            })
++            .await
++            {
++                Ok(Ok(v)) => v,
++                Ok(Err(e)) => {
++                    return openai_error(
++                        StatusCode::BAD_REQUEST,
++                        "invalid_request_error",
++                        "vision_encode_error",
++                        e,
++                    );
++                }
++                Err(e) => {
++                    return openai_error(
++                        StatusCode::INTERNAL_SERVER_ERROR,
++                        "server_error",
++                        "vision_task_failed",
++                        e.to_string(),
++                    );
++                }
++            };
++        for (data, rows, nx, ny) in encoded {
++            image_token_counts.push(rows);
++            vision_embd.extend_from_slice(&data);
++            vision_rows += rows as i32;
++            // M-RoPE 视觉坐标：每一行 [T,H,W]；服务端无需猜测 nx/ny。
++            for iy in 0..ny {
++                for ix in 0..nx {
++                    vision_pos3.push(0);   // T
++                    vision_pos3.push(iy as i32); // H
++                    vision_pos3.push(ix as i32); // W
++                }
++            }
++        }
++    }
++
++    // 视频链路：本地文件 / file:// / data URI / 公网 URL，按 fps 抽帧为 RGB24，
++    // 两帧一组交给 mtmd 时间合并编码；总视觉 token 受 32k 上下文预算约束。
++    let video_urls = collect_media_urls(&req.messages, true);
++    let mut video_segments: Vec<Vec<(String, usize)>> = Vec::new();
++    let video_fps_input = req.video_fps.unwrap_or(2.0);
++    if !video_fps_input.is_finite() || !(0.25..=4.0).contains(&video_fps_input) {
++        return openai_error(
++            StatusCode::BAD_REQUEST,
++            "invalid_request_error",
++            "invalid_video_fps",
++            "video_fps must be finite and in [0.25, 4.0]",
++        );
++    }
++    let video_fps = video_fps_input;
++    if !video_urls.is_empty() {
++        let Some(vision) = state.vision.clone() else {
++            return openai_error(
++                StatusCode::SERVICE_UNAVAILABLE,
++                "server_error",
++                "vision_unavailable",
++                "Quma-Vision is not enabled on this server; video requests are rejected.",
++            );
++        };
++        if !vision.supports_video_pair() {
++            return openai_error(
++                StatusCode::BAD_REQUEST,
++                "invalid_request_error",
++                "video_unsupported",
++                "quma_vision_bridge.dll does not expose qv_encode_video_pair",
++            );
++        }
++        let max_video_tokens = req.max_video_tokens.unwrap_or(8192).min(12288);
++        if max_video_tokens == 0 {
++            return openai_error(
++                StatusCode::BAD_REQUEST,
++                "invalid_request_error",
++                "invalid_video_budget",
++                "max_video_tokens must be > 0",
++            );
++        }
++        let mut decoded: Vec<Vec<u8>> = Vec::with_capacity(video_urls.len());
++        for (i, u) in video_urls.iter().enumerate() {
++            match decode_image_source(u).await {
++                Ok(b) => decoded.push(b),
++                Err(e) => {
++                    return openai_error(
++                        StatusCode::BAD_REQUEST,
++                        "invalid_request_error",
++                        "invalid_video",
++                        format!("video #{}: {e}", i + 1),
++                    );
++                }
++            }
++        }
++        let encoded = match tokio::task::spawn_blocking(move || -> Result<Vec<(Vec<f32>, Vec<i32>, usize, Vec<(String, usize)>)>, String> {
++            let mut out = Vec::with_capacity(decoded.len());
++            for (i, bytes) in decoded.into_iter().enumerate() {
++                match encode_video_bytes(&vision, &bytes, video_fps, max_video_tokens) {
++                    Ok(v) => out.push(v),
++                    Err(e) => return Err(format!("video #{}: {e}", i + 1)),
++                }
++            }
++            Ok(out)
++        })
++        .await
++        {
++            Ok(Ok(v)) => v,
++            Ok(Err(e)) => {
++                return openai_error(
++                    StatusCode::BAD_REQUEST,
++                    "invalid_request_error",
++                    "video_encode_error",
++                    e,
++                );
++            }
++            Err(e) => {
++                return openai_error(
++                    StatusCode::INTERNAL_SERVER_ERROR,
++                    "server_error",
++                    "video_task_failed",
++                    e.to_string(),
++                );
++            }
++        };
++        for (data, pos3, rows, segments) in encoded {
++            vision_embd.extend_from_slice(&data);
++            vision_pos3.extend_from_slice(&pos3);
++            vision_rows += rows as i32;
++            video_segments.push(segments);
++        }
++    }
+     let prompt_ids = match encode_qwen4_chat(
+         &state.tokenizer,
+         &req.messages,
+@@ -634,6 +1091,8 @@ async fn chat_completions_handler(
+             add_generation_prompt: true,
+             reasoning_effort: effort,
+             preserve_thinking,
++            image_token_counts: &image_token_counts,
++            video_segments: &video_segments,
+         },
+     ) {
+         Ok(ids) => ids,
+@@ -707,6 +1166,11 @@ async fn chat_completions_handler(
+     if !state.preset.generation_defaults.use_default_eos {
+         flags |= QUMA_GEN_FLAG_NO_DEFAULT_EOS;
+     }
++    if vision_rows > 0 {
++        // 含图请求强制重置前缀缓存：不同图片的占位 token 序列相同，前缀复用会误用旧 KV；
++        // DFlash2 草稿令牌由目标模型贪心校验，理论不破坏正确性，交由 A/B 实测验证。
++        flags |= QUMA_GEN_FLAG_FORCE_RESET;
++    }
+ 
+     let (event_tx, event_rx) = mpsc::unbounded_channel();
+     let cancel_flag = Arc::new(AtomicBool::new(false));
+@@ -731,6 +1195,9 @@ async fn chat_completions_handler(
+             .skip_special_tokens_in_text,
+         cancel_flag,
+         event_tx,
++        vision_embd,
++        vision_rows,
++        vision_pos3,
+     };
+ 
+     let guard = match state.worker.try_submit(job) {
