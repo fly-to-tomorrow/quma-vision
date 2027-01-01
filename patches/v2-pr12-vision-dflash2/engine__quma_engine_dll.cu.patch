@@ -1,0 +1,305 @@
+﻿diff --git "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\engine\\quma_engine_dll.cu" "b/D:\\AI\\environment\\Quma\\src_v12\\engine\\quma_engine_dll.cu"
+index 3f0aeac..75f1997 100644
+--- "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\engine\\quma_engine_dll.cu"
++++ "b/D:\\AI\\environment\\Quma\\src_v12\\engine\\quma_engine_dll.cu"
+@@ -120,6 +120,16 @@ struct QumaEngineCore {
+     uint64_t tok_embd_file_off = 0;
+     QumaPleReader ple_reader;
+ 
++    // === Quma-Vision (官方 M-RoPE 3D 位置编码) ===
++    // 外部视觉向量（每行 2048 float），遇到 <|image_pad|> (248056) 时按顺序替换 tok_embd 行。
++    // vision_pos3: [n_rows * 3]，按每张图 nx/ny 展开官方 T/H/W 坐标（交错进 64 维 RoPE）。
++    bool    has_vision = false;
++    bool    vision_active = false; // 仅在 prefill 阶段消费视觉向量，草稿/验证路径不消耗
++    std::vector<float> vision_embd;
++    size_t  vision_row_used = 0;
++    size_t  vision_row_total = 0;
++    std::vector<int32_t> vision_pos3;
++
+     void * d_weights = nullptr;
+     void * d_state   = nullptr;
+     void * d_scratch = nullptr;
+@@ -139,6 +149,9 @@ struct QumaEngineCore {
+     int max_ctx = 2048;
+     int max_n   = 64;
+     int kv_len  = 0;
++    // 独立于 KV 槽位索引的 M-RoPE 位置游标：图片段按官方 next_pos = max_vision_pos + 1 推进，
++    // 后续生成 token 不再假设位置等于 kv_len。
++    int32_t next_pos = 0;
+     int32_t last_tok[2] = { -1, -1 };
+ 
+     float * d_gdn_ssm[30]  = {};
+@@ -188,7 +201,10 @@ struct QumaEngineCore {
+     float    * d_moe_pairs = nullptr;
+     float      moe_gu_scale = 1.063f;
+     float      moe_dn_scale = 1.042f;
++    // === Quma-Vision M-RoPE (官方交织 3D 位置编码) ===
++    // d_pos: [max_n, 3] 交错 (t,h,w)
+     int32_t  * d_pos = nullptr;
++    std::vector<int32_t> prompt_pos3; // [n_prompt * 3]，当前请求预计算位置
+     int32_t  * d_kv_len = nullptr;
+     uint64_t * d_tmask = nullptr;
+     int32_t  * d_parent = nullptr;
+@@ -647,7 +663,7 @@ struct QumaEngineCore {
+         d_pt        = (int32_t *) sc_alloc((size_t) max_n * 8 * 4);
+         d_tpid      = (int32_t *) sc_alloc((size_t) max_n * 8 * 4);
+         d_pw        = (float   *) sc_alloc((size_t) max_n * 8 * 4);
+-        d_pos       = (int32_t *) sc_alloc((size_t) max_n * 4);
++        d_pos       = (int32_t *) sc_alloc((size_t) max_n * 3 * 4);
+         d_kv_len    = (int32_t *) sc_alloc(16);
+         d_tmask     = (uint64_t *) sc_alloc((size_t) max_n * 8);
+         d_parent    = (int32_t *) sc_alloc((size_t) max_n * 4);
+@@ -692,7 +708,7 @@ struct QumaEngineCore {
+ 
+         if ((e = hipHostMalloc(&h_embd_pin,  (size_t) max_n * 2048 * 4, hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin embd", err_out);
+         if ((e = hipHostMalloc(&h_ple_pin,   (size_t) max_n * 2048 * 4, hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin ple", err_out);
+-        if ((e = hipHostMalloc(&h_pos_pin,   (size_t) max_n * 4,        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin pos", err_out);
++        if ((e = hipHostMalloc(&h_pos_pin,   (size_t) max_n * 3 * 4,    hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin pos", err_out);
+         if ((e = hipHostMalloc(&h_kv_pin,    16,                        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin kv", err_out);
+         if ((e = hipHostMalloc(&h_top1_pin,  (size_t) max_n * 4,        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin top1", err_out);
+         if ((e = hipHostMalloc(&h_tmask_pin, (size_t) max_n * 8,        hipHostMallocDefault)) != hipSuccess) return quma_hip_err(e, "pin tmask", err_out);
+@@ -710,6 +726,7 @@ struct QumaEngineCore {
+         hipError_t e = hipMemsetAsync(d_state, 0, recurrent_state_bytes, stream);
+         if (e != hipSuccess) return quma_hip_err(e, "reset_state hipMemsetAsync", err_out);
+         kv_len = 0;
++        next_pos = 0;
+         last_tok[0] = -1;
+         last_tok[1] = -1;
+         return QUMA_OK;
+@@ -720,6 +737,16 @@ struct QumaEngineCore {
+             std::memset(dst_2048, 0, 2048 * sizeof(float));
+             return;
+         }
++        if (has_vision && vision_active && tok == 248056) { // <|image_pad|> : 用外部视觉向量替换
++            const size_t idx = (size_t) vision_row_used;
++            if (idx < vision_embd.size() / 2048) {
++                std::memcpy(dst_2048, vision_embd.data() + idx * 2048, 2048 * sizeof(float));
++                ++vision_row_used;
++            } else {
++                std::memset(dst_2048, 0, 2048 * sizeof(float));
++            }
++            return;
++        }
+         if (tok_embd_mmap) {
+             const uint16_t * row_f16 = tok_embd_mmap + (size_t) tok * 2048ULL;
+             for (int d = 0; d < 2048; ++d) dst_2048[d] = fp16_bits_to_f32(row_f16[d]);
+@@ -742,7 +769,9 @@ struct QumaEngineCore {
+         if (kv_len + N > max_ctx) { err_out = "verify_tree: KV overflow"; return QUMA_ERR_CONTEXT_OVERFLOW; }
+ 
+         for (int t = 0; t < N; ++t) {
+-            h_pos_pin[t]   = kv_len + tree.depth[t];
++            h_pos_pin[t * 3 + 0] = next_pos + tree.depth[t];
++            h_pos_pin[t * 3 + 1] = next_pos + tree.depth[t];
++            h_pos_pin[t * 3 + 2] = next_pos + tree.depth[t];
+             h_par_pin[t]   = tree.parent[t];
+             h_tmask_pin[t] = tree.mask[t];
+             read_tok_embd_row(tree.tokens[t], h_embd_pin + (size_t) t * 2048);
+@@ -758,7 +787,7 @@ struct QumaEngineCore {
+         hipError_t e;
+         if ((e = hipMemcpyAsync(d_embd,      h_embd_pin,  (size_t) N * 2048 * 4, hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify embd", err_out);
+         if ((e = hipMemcpyAsync(d_ple_emb,   h_ple_pin,   (size_t) N * 2048 * 4, hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify ple", err_out);
+-        if ((e = hipMemcpyAsync(d_pos,       h_pos_pin,   (size_t) N * 4,        hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify pos", err_out);
++        if ((e = hipMemcpyAsync(d_pos,       h_pos_pin,   (size_t) N * 3 * 4,    hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify pos", err_out);
+         if ((e = hipMemcpyAsync(d_parent,    h_par_pin,   (size_t) N * 4,        hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify par", err_out);
+         if ((e = hipMemcpyAsync(d_tmask,     h_tmask_pin, (size_t) N * 8,        hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify tmask", err_out);
+         if ((e = hipMemcpyAsync(d_dfs_ops,   h_dfs_pin,   (size_t) tree.dfs_n_ops * 4, hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "verify dfs", err_out);
+@@ -812,18 +841,29 @@ struct QumaEngineCore {
+             last_tok[1] = tree.tokens[path[k]];
+         }
+         kv_len += n_acc;
++        next_pos += tree.depth[path[n_acc - 1]] + 1;
+         return QUMA_OK;
+     }
+ 
+     QumaStatus forward_batch(const int32_t * tokens, int N, bool compute_logits,
+                              int32_t * out_top1, float * out_logits_last,
+                              bool allow_graph, std::string & err_out,
+-                             quma_gfx11::GdnUpdates * updates = nullptr) {
++                             quma_gfx11::GdnUpdates * updates = nullptr,
++                             const int32_t * pos3_in = nullptr) {
+         if (N < 1 || N > max_n) { err_out = "forward_batch: N out of [1..max_n]"; return QUMA_ERR_INTERNAL; }
+         if (kv_len + N > max_ctx) { err_out = "forward_batch: KV overflow"; return QUMA_ERR_CONTEXT_OVERFLOW; }
+ 
+         for (int t = 0; t < N; ++t) {
+-            h_pos_pin[t] = kv_len + t;
++            if (pos3_in) {
++                h_pos_pin[t * 3 + 0] = pos3_in[t * 3 + 0];
++                h_pos_pin[t * 3 + 1] = pos3_in[t * 3 + 1];
++                h_pos_pin[t * 3 + 2] = pos3_in[t * 3 + 2];
++            } else {
++                int32_t p = next_pos + t;
++                h_pos_pin[t * 3 + 0] = p;
++                h_pos_pin[t * 3 + 1] = p;
++                h_pos_pin[t * 3 + 2] = p;
++            }
+             read_tok_embd_row(tokens[t], h_embd_pin + (size_t) t * 2048);
+         }
+         if (!ple_reader.read_batch_ple(hdr, tokens, N, last_tok[0], last_tok[1], h_ple_pin)) {
+@@ -835,7 +875,7 @@ struct QumaEngineCore {
+         hipError_t e;
+         if ((e = hipMemcpyAsync(d_embd,    h_embd_pin, (size_t) N * 2048 * 4, hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd embd", err_out);
+         if ((e = hipMemcpyAsync(d_ple_emb, h_ple_pin,  (size_t) N * 2048 * 4, hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd ple", err_out);
+-        if ((e = hipMemcpyAsync(d_pos,     h_pos_pin,  (size_t) N * 4,        hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd pos", err_out);
++        if ((e = hipMemcpyAsync(d_pos,     h_pos_pin,  (size_t) N * 3 * 4,    hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd pos", err_out);
+         if ((e = hipMemcpyAsync(d_kv_len, h_kv_pin, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream)) != hipSuccess) return quma_hip_err(e, "fwd kvlen", err_out);
+ 
+         hipGraphExec_t * g_slot = (N <= 16) ? &graph_exec[N]
+@@ -878,6 +918,18 @@ struct QumaEngineCore {
+ 
+         for (int t = 0; t < N; ++t) { last_tok[0] = last_tok[1]; last_tok[1] = tokens[t]; }
+         kv_len += N;
++        if (pos3_in) {
++            int32_t p3max = next_pos;
++            for (int t = 0; t < N; ++t) {
++                const int32_t t3 = pos3_in[t * 3 + 0];
++                const int32_t h3 = pos3_in[t * 3 + 1];
++                const int32_t w3 = pos3_in[t * 3 + 2];
++                p3max = std::max(p3max, std::max(t3, std::max(h3, w3)) + 1);
++            }
++            next_pos = p3max;
++        } else {
++            next_pos += N;
++        }
+         if (compute_logits && out_top1) std::memcpy(out_top1, h_top1_pin, (size_t) N * 4);
+         return QUMA_OK;
+     }
+@@ -1040,6 +1092,7 @@ struct QumaEngineOpaque {
+     void invalidate_session_on_error_locked() {
+         committed_tokens.clear();
+         eng.kv_len = 0;
++        eng.next_pos = 0;
+         eng.last_tok[0] = -1;
+         eng.last_tok[1] = -1;
+         if (has_draft) {
+@@ -1619,6 +1672,7 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
+             const bool include_stop = (gp.flags & QUMA_GEN_FLAG_INCLUDE_STOP_TOKEN) != 0;
+             const bool use_def_eos  = (gp.flags & QUMA_GEN_FLAG_NO_DEFAULT_EOS) == 0;
+             const bool force_reset  = (gp.flags & QUMA_GEN_FLAG_FORCE_RESET) != 0;
++            const bool request_has_image = (std::find(prompt_ids, prompt_ids + n_prompt, 248056) != prompt_ids + n_prompt);
+             const bool use_draft    = engine->has_draft &&
+                                       (engine->spec_mode != QUMA_SPEC_DISABLED) &&
+                                       ((gp.flags & QUMA_GEN_FLAG_NO_DRAFT) == 0) &&
+@@ -1661,10 +1715,63 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
+                 n_reused = 0;
+             }
+             st_out.n_prefix_reused = n_reused;
++            // 视觉向量与 3D M-RoPE 位置：仅在 prefill 阶段按顺序消耗；重置计数器，使得从 n_reused 开始的 <|image_pad|> 依次取向量
++            engine->eng.vision_row_used = 0;
++            // 若存在前缀复用，先跳过已有前缀中的 image_pad（已消耗）
++            for (int32_t i = 0; i < n_reused; ++i) {
++                if (prompt_ids[i] == 248056) ++engine->eng.vision_row_used;
++            }
++            // 预计算整段 prompt 的交织 3D 位置（T/H/W -> 64 维 RoPE pair 交错）。
++            // 官方 Qwen4 get_rope_index 语义：
++            //   - 文本 token: (pos, pos, pos)，随后 pos += 1；
++            //   - 连续 <|image_pad|> 图片段: start = 当前 pos，每行 (start+t, start+h, start+w)，
++            //     段末 official current_pos = max(vision_position_ids) + 1，
++            //     而不是 token 下标推进（图片后文本不再跳 nx*ny 个位置）。
++            // 必须分离 token 下标 tok_idx 与位置游标 pos_cursor；整段从 0 重算，
++            // 使前缀复用（纯文本）与含图强制重置都能得到一致位置与 next_pos。
++            engine->eng.prompt_pos3.assign((size_t) n_prompt * 3, 0);
++            int32_t prompt_next_pos = 0;
++            {
++                int32_t tok_idx = 0;
++                int32_t pos_cursor = 0;
++                size_t vrow = 0;
++                const size_t vision_rows_avail = engine->eng.vision_pos3.size() / 3;
++                while (tok_idx < n_prompt) {
++                    if (prompt_ids[tok_idx] == 248056) {
++                        const int32_t start_pos = pos_cursor;
++                        int32_t len = 0;
++                        while (tok_idx + len < n_prompt && prompt_ids[tok_idx + len] == 248056) ++len;
++                        int32_t maxpos = start_pos - 1;
++                        for (int32_t i = 0; i < len; ++i) {
++                            int32_t t = start_pos, h = start_pos, w = start_pos;
++                            if (vrow < vision_rows_avail) {
++                                t = start_pos + engine->eng.vision_pos3[vrow * 3 + 0];
++                                h = start_pos + engine->eng.vision_pos3[vrow * 3 + 1];
++                                w = start_pos + engine->eng.vision_pos3[vrow * 3 + 2];
++                            }
++                            engine->eng.prompt_pos3[(size_t) (tok_idx + i) * 3 + 0] = t;
++                            engine->eng.prompt_pos3[(size_t) (tok_idx + i) * 3 + 1] = h;
++                            engine->eng.prompt_pos3[(size_t) (tok_idx + i) * 3 + 2] = w;
++                            maxpos = std::max(maxpos, std::max(t, std::max(h, w)));
++                            ++vrow;
++                        }
++                        tok_idx += len;
++                        pos_cursor = std::max(pos_cursor, maxpos + 1);
++                        continue;
++                    }
++                    engine->eng.prompt_pos3[(size_t) tok_idx * 3 + 0] = pos_cursor;
++                    engine->eng.prompt_pos3[(size_t) tok_idx * 3 + 1] = pos_cursor;
++                    engine->eng.prompt_pos3[(size_t) tok_idx * 3 + 2] = pos_cursor;
++                    ++pos_cursor;
++                    ++tok_idx;
++                }
++                prompt_next_pos = pos_cursor;
++            }
+ 
+             // 2. Delta prefill (+ DFlash2 feature inject whenever engine->has_draft so df2.kv_ctx == eng.kv_len!)
+             auto t_pp0 = std::chrono::steady_clock::now();
+             int32_t first_tok = -1;
++            engine->eng.vision_active = request_has_image && engine->eng.has_vision;
+             for (int32_t off = n_reused; off < n_prompt; ) {
+                 if (engine->cancel_flag.load(std::memory_order_acquire)) {
+                     hipError_t se = hipStreamSynchronize(engine->eng.stream);
+@@ -1682,7 +1789,9 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
+                     prompt_ids + off, n, want_logits,
+                     want_logits ? top1 : nullptr,
+                     (want_logits && !is_greedy) ? engine->h_logits.data() : nullptr,
+-                    !is_last, err);
++                    !is_last, err,
++                    nullptr,
++                    engine->eng.prompt_pos3.data() + (size_t) off * 3);
+                 if (status != QUMA_OK) return fail_midflight(status, err);
+ 
+                 if (engine->has_draft) {
+@@ -1702,6 +1811,10 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
+                 }
+                 off += n;
+             }
++            engine->eng.vision_active = false;
++            // 预填充完成后锁定位置游标为整段 prompt 的官方下一位置，
++            // 避免图片段后沿用 token 下标/批量最大值误差。
++            engine->eng.next_pos = prompt_next_pos;
+             if (engine->has_draft && gp.max_new_tokens == 0) {
+                 hipError_t e = hipStreamSynchronize(engine->eng.stream);
+                 if (e != hipSuccess) return fail_midflight(quma_hip_err(e, "prefill-only sync", err), err);
+@@ -2141,4 +2254,37 @@ QUMA_API QumaStatus QUMA_CALL quma_generate(
+     }
+ }
+ 
++// ============================================================================
++// Quma-Vision（最小验证）：设置/清除外部视觉向量
++// image_embd: n_rows * 2048 float（行主序，与 mmproj 输出一致）
++// 遇 <|image_pad|>（token 248056）时按顺序替换 tok_embd 行
++// ============================================================================
++QUMA_API QumaStatus QUMA_CALL quma_vision_set_embeddings(
++        QumaEngineHandle engine,
++        const float * image_embd,
++        int32_t n_rows,
++        const int32_t * pos3) {
++    if (!engine) { set_error_tls("quma_vision_set_embeddings: engine is NULL"); return QUMA_ERR_INVALID_ARG; }
++    if (n_rows < 0 || (n_rows > 0 && !image_embd)) {
++        set_error_tls("quma_vision_set_embeddings: invalid args");
++        return QUMA_ERR_INVALID_ARG;
++    }
++    std::lock_guard<std::mutex> lk(engine->op_mtx);
++    engine->eng.has_vision = (n_rows > 0);
++    engine->eng.vision_active = false;
++    engine->eng.vision_row_used = 0;
++    engine->eng.vision_row_total = (size_t) n_rows;
++    if (n_rows > 0) {
++        engine->eng.vision_embd.assign(image_embd, image_embd + (size_t) n_rows * 2048);
++    } else {
++        engine->eng.vision_embd.clear();
++    }
++    if (pos3 && n_rows > 0) {
++        engine->eng.vision_pos3.assign(pos3, pos3 + (size_t) n_rows * 3);
++    } else {
++        engine->eng.vision_pos3.clear();
++    }
++    return QUMA_OK;
++}
++
+ } // extern "C"
