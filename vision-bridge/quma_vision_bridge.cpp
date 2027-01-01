@@ -55,6 +55,15 @@ struct QumaVisionCtx {
     const mtmd_input_chunk * (*mtmd_input_chunks_get)(const mtmd_input_chunks *, size_t) = nullptr;
     int (*mtmd_input_chunk_get_type)(const mtmd_input_chunk *) = nullptr;
     size_t (*mtmd_input_chunk_get_n_tokens)(const mtmd_input_chunk *) = nullptr;
+    const void * (*mtmd_input_chunk_get_tokens_image)(const mtmd_input_chunk *) = nullptr;
+    int32_t (*mtmd_image_tokens_get_nx)(const void *) = nullptr;
+    int32_t (*mtmd_image_tokens_get_ny)(const void *) = nullptr;
+    size_t (*mtmd_image_tokens_get_n_pos)(const void *) = nullptr;
+    struct mtmd_decoder_pos { uint32_t t, x, y, z; };
+    mtmd_decoder_pos (*mtmd_image_tokens_get_decoder_pos)(const void *, int32_t, size_t) = nullptr;
+    void (*mtmd_bitmap_set_mergeable)(mtmd_bitmap *, bool) = nullptr;
+    void (*mtmd_bitmap_set_is_video)(mtmd_bitmap *, bool) = nullptr;
+    int32_t (*mtmd_tokenize_from_parts)(const mtmd_context *, mtmd_input_chunks *, const void * const *, size_t, bool) = nullptr;
     int32_t (*mtmd_tokenize)(const mtmd_context *, mtmd_input_chunks *, const mtmd_input_text *, const mtmd_bitmap * const *, size_t) = nullptr;
     int32_t (*mtmd_encode_chunk)(mtmd_context *, const mtmd_input_chunk *) = nullptr;
     float * (*mtmd_get_output_embd)(mtmd_context *) = nullptr;
@@ -145,6 +154,14 @@ QV_API QumaVisionCtx * qv_create(const char * llama_dir, const char * mmproj_pat
     c->mtmd_input_chunks_get = sym<decltype(c->mtmd_input_chunks_get)>(c->hmtmd, "mtmd_input_chunks_get");
     c->mtmd_input_chunk_get_type = sym<decltype(c->mtmd_input_chunk_get_type)>(c->hmtmd, "mtmd_input_chunk_get_type");
     c->mtmd_input_chunk_get_n_tokens = sym<decltype(c->mtmd_input_chunk_get_n_tokens)>(c->hmtmd, "mtmd_input_chunk_get_n_tokens");
+    c->mtmd_input_chunk_get_tokens_image = sym<decltype(c->mtmd_input_chunk_get_tokens_image)>(c->hmtmd, "mtmd_input_chunk_get_tokens_image");
+    c->mtmd_image_tokens_get_nx = sym<decltype(c->mtmd_image_tokens_get_nx)>(c->hmtmd, "mtmd_image_tokens_get_nx");
+    c->mtmd_image_tokens_get_ny = sym<decltype(c->mtmd_image_tokens_get_ny)>(c->hmtmd, "mtmd_image_tokens_get_ny");
+    c->mtmd_image_tokens_get_n_pos = sym<decltype(c->mtmd_image_tokens_get_n_pos)>(c->hmtmd, "mtmd_image_tokens_get_n_pos");
+    c->mtmd_image_tokens_get_decoder_pos = sym<decltype(c->mtmd_image_tokens_get_decoder_pos)>(c->hmtmd, "mtmd_image_tokens_get_decoder_pos");
+    c->mtmd_bitmap_set_mergeable = sym<decltype(c->mtmd_bitmap_set_mergeable)>(c->hmtmd, "mtmd_bitmap_set_mergeable");
+    c->mtmd_bitmap_set_is_video = sym<decltype(c->mtmd_bitmap_set_is_video)>(c->hmtmd, "mtmd_bitmap_set_is_video");
+    c->mtmd_tokenize_from_parts = sym<decltype(c->mtmd_tokenize_from_parts)>(c->hmtmd, "mtmd_tokenize_from_parts");
     c->mtmd_tokenize = sym<decltype(c->mtmd_tokenize)>(c->hmtmd, "mtmd_tokenize");
     c->mtmd_encode_chunk = sym<decltype(c->mtmd_encode_chunk)>(c->hmtmd, "mtmd_encode_chunk");
     c->mtmd_get_output_embd = sym<decltype(c->mtmd_get_output_embd)>(c->hmtmd, "mtmd_get_output_embd");
@@ -239,6 +256,8 @@ QV_API int32_t qv_encode_image_grid(QumaVisionCtx * c, const unsigned char * byt
 
     int32_t rc = -4;
     int32_t n_vis = 0;
+    int32_t real_nx = 0;
+    int32_t real_ny = 0;
     std::vector<float> vis;
     size_t n_chunks = c->mtmd_input_chunks_size(chunks);
     for (size_t i = 0; i < n_chunks; ++i) {
@@ -246,6 +265,13 @@ QV_API int32_t qv_encode_image_grid(QumaVisionCtx * c, const unsigned char * byt
         if (c->mtmd_input_chunk_get_type(ck) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
             if (c->mtmd_encode_chunk(c->mctx, ck) != 0) { rc = -3; break; }
             n_vis = (int32_t) c->mtmd_input_chunk_get_n_tokens(ck);
+            if (c->mtmd_input_chunk_get_tokens_image && c->mtmd_image_tokens_get_nx && c->mtmd_image_tokens_get_ny) {
+                const void * img_tok = c->mtmd_input_chunk_get_tokens_image(ck);
+                if (img_tok) {
+                    real_nx = c->mtmd_image_tokens_get_nx(img_tok);
+                    real_ny = c->mtmd_image_tokens_get_ny(img_tok);
+                }
+            }
             float * e = c->mtmd_get_output_embd(c->mctx);
             if (!e || n_vis <= 0) { rc = -3; break; }
             vis.assign(e, e + (size_t) n_vis * 2048);
@@ -257,23 +283,30 @@ QV_API int32_t qv_encode_image_grid(QumaVisionCtx * c, const unsigned char * byt
     c->mtmd_bitmap_free(bmp);
     if (rc != 0) return rc;
 
-    // 由 n_vis 与原始宽高比还原视觉网格 (nx, ny)：n_vis = nx * ny。
-    // 取最接近 sqrt(n_vis) 的因子对；再用原图宽/高方向决定 W 与 H。
+    // 优先使用 mtmd 返回的真实视觉网格 (nx, ny)；仅在符号缺失时回退到因子分解启发式。
     if (out_nx || out_ny) {
-        int32_t best_a = 1, best_b = (int32_t) n_vis;
-        double best_diff = 1e30;
-        for (int32_t a = 1; (int64_t) a * a <= (int64_t) n_vis; ++a) {
-            if (n_vis % a != 0) continue;
-            int32_t b = (int32_t) n_vis / a;
-            double diff = std::fabs((double) b - std::sqrt((double) n_vis));
-            if (diff < best_diff) {
-                best_diff = diff;
-                best_a = a;
-                best_b = b;
-            }
+        int32_t nx = real_nx;
+        int32_t ny = real_ny;
+        if (nx > 0 && ny > 0 && (int64_t) nx * (int64_t) ny != (int64_t) n_vis) {
+            // 网格与视觉 token 数不一致，仍以 mtmd 真实网格为准但返回错误避免位置错位
+            return -1;
         }
-        int32_t nx = (w >= h) ? best_b : best_a;
-        int32_t ny = (w >= h) ? best_a : best_b;
+        if (nx <= 0 || ny <= 0) {
+            int32_t best_a = 1, best_b = (int32_t) n_vis;
+            double best_diff = 1e30;
+            for (int32_t a = 1; (int64_t) a * a <= (int64_t) n_vis; ++a) {
+                if (n_vis % a != 0) continue;
+                int32_t b = (int32_t) n_vis / a;
+                double diff = std::fabs((double) b - std::sqrt((double) n_vis));
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    best_a = a;
+                    best_b = b;
+                }
+            }
+            nx = (w >= h) ? best_b : best_a;
+            ny = (w >= h) ? best_a : best_b;
+        }
         if (out_nx) *out_nx = nx;
         if (out_ny) *out_ny = ny;
     }
@@ -286,6 +319,99 @@ QV_API int32_t qv_encode_image_grid(QumaVisionCtx * c, const unsigned char * byt
 }
 
 QV_API void qv_free_embd(float * p) {
+    free(p);
+}
+
+// 视频帧对编码：将一组 RGB24 帧（同尺寸，偶数帧；mtmd 自动两两时间合并）编码为
+// 视觉向量与每行 (t,h,w) 相对 M-RoPE 坐标。返回 0 成功，负值为错误码。
+struct QvPart { const mtmd_input_text * text; const mtmd_bitmap * bitmap; };
+
+QV_API int32_t qv_encode_video_pair(QumaVisionCtx * c, const unsigned char * rgb_frames,
+                                    int32_t n_frames, int32_t w, int32_t h,
+                                    float ** out_embd, int32_t * out_n_rows,
+                                    int32_t ** out_pos3);
+
+QV_API int32_t qv_encode_video_pair(QumaVisionCtx * c, const unsigned char * rgb_frames,
+                                    int32_t n_frames, int32_t w, int32_t h,
+                                    float ** out_embd, int32_t * out_n_rows,
+                                    int32_t ** out_pos3) {
+    if (out_embd) *out_embd = nullptr;
+    if (out_n_rows) *out_n_rows = 0;
+    if (!c || !rgb_frames || n_frames <= 0 || w <= 0 || h <= 0 || !out_embd || !out_n_rows || !out_pos3)
+        return -1;
+    if (!c->mtmd_tokenize_from_parts || !c->mtmd_bitmap_set_mergeable || !c->mtmd_bitmap_set_is_video ||
+        !c->mtmd_image_tokens_get_decoder_pos)
+        return -9;
+    if ((n_frames & 1) != 0)
+        return -10;
+    std::lock_guard<std::mutex> lk(c->mtx);
+
+    std::vector<mtmd_bitmap *> bmps;
+    std::vector<QvPart> parts;
+    std::vector<const void *> part_ptrs;
+    bmps.reserve(n_frames);
+    parts.reserve(n_frames);
+    part_ptrs.reserve(n_frames);
+    const size_t frame_bytes = (size_t) w * h * 3;
+    for (int32_t i = 0; i < n_frames; ++i) {
+        mtmd_bitmap * bmp = c->mtmd_bitmap_init((uint32_t) w, (uint32_t) h, rgb_frames + (size_t) i * frame_bytes);
+        if (!bmp) {
+            for (auto * b : bmps) c->mtmd_bitmap_free(b);
+            return -1;
+        }
+        c->mtmd_bitmap_set_mergeable(bmp, true);
+        c->mtmd_bitmap_set_is_video(bmp, true);
+        bmps.push_back(bmp);
+        parts.push_back(QvPart{nullptr, bmp});
+        part_ptrs.push_back(&parts.back());
+    }
+    mtmd_input_chunks * chunks = c->mtmd_input_chunks_init();
+    if (!chunks) {
+        for (auto * b : bmps) c->mtmd_bitmap_free(b);
+        return -1;
+    }
+    int32_t trc = c->mtmd_tokenize_from_parts(c->mctx, chunks, part_ptrs.data(), part_ptrs.size(), false);
+    std::vector<float> vis;
+    std::vector<int32_t> pos3;
+    int32_t rc = -4;
+    if (trc == 0) {
+        size_t n_chunks = c->mtmd_input_chunks_size(chunks);
+        for (size_t i = 0; i < n_chunks; ++i) {
+            const mtmd_input_chunk * ck = c->mtmd_input_chunks_get(chunks, i);
+            if (c->mtmd_input_chunk_get_type(ck) != MTMD_INPUT_CHUNK_TYPE_IMAGE) continue;
+            if (c->mtmd_encode_chunk(c->mctx, ck) != 0) { rc = -3; break; }
+            int32_t n_vis = (int32_t) c->mtmd_input_chunk_get_n_tokens(ck);
+            const void * img = c->mtmd_input_chunk_get_tokens_image(ck);
+            float * e = c->mtmd_get_output_embd(c->mctx);
+            if (!e || n_vis <= 0 || !img) { rc = -3; break; }
+            vis.insert(vis.end(), e, e + (size_t) n_vis * 2048);
+            for (int32_t j = 0; j < n_vis; ++j) {
+                auto p = c->mtmd_image_tokens_get_decoder_pos(img, 0, (size_t) j);
+                pos3.push_back((int32_t) p.t);
+                pos3.push_back((int32_t) p.y); // H (行)
+                pos3.push_back((int32_t) p.x); // W (列)
+            }
+            rc = 0;
+        }
+    } else {
+        rc = -2;
+    }
+    c->mtmd_input_chunks_free(chunks);
+    for (auto * b : bmps) c->mtmd_bitmap_free(b);
+    if (rc != 0) return rc;
+
+    float * buf = (float *) malloc(vis.size() * sizeof(float));
+    int32_t * pbuf = (int32_t *) malloc(pos3.size() * sizeof(int32_t));
+    if (!buf || !pbuf) { free(buf); free(pbuf); return -1; }
+    memcpy(buf, vis.data(), vis.size() * sizeof(float));
+    memcpy(pbuf, pos3.data(), pos3.size() * sizeof(int32_t));
+    *out_embd = buf;
+    *out_n_rows = (int32_t) (vis.size() / 2048);
+    *out_pos3 = pbuf;
+    return 0;
+}
+
+QV_API void qv_free_pos3(int32_t * p) {
     free(p);
 }
 
