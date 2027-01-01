@@ -1,0 +1,18 @@
+﻿diff --git "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\engine\\quma_capi.h" "b/D:\\AI\\environment\\Quma\\src_v12\\engine\\quma_capi.h"
+index 188a84f..6751ca4 100644
+--- "a/D:\\AI\\environment\\Quma\\publish_quma_gfx1103_vision_dflash2\\base_pr12_extract\\Quma-3de1385cd0a94054956562b5193acf2dfb809e29\\engine\\quma_capi.h"
++++ "b/D:\\AI\\environment\\Quma\\src_v12\\engine\\quma_capi.h"
+@@ -331,6 +331,13 @@ typedef QumaStatus   (QUMA_CALL * PFN_quma_generate)(
+     QumaEngineHandle, const int32_t *, int32_t, const QumaGenParams *,
+     quma_token_callback, void *, QumaGenStats *);
+ 
++/* Quma-Vision extension (optional export, ABI minor-compatible):
++ * Supply n_rows * 2048 float image embeddings and optional n_rows * 3 int32
++ * interleaved M-RoPE positions (T,H,W; nullptr = legacy 1D scalar positions).
++ */
++typedef QumaStatus (QUMA_CALL * PFN_quma_vision_set_embeddings)(
++    QumaEngineHandle, const float *, int32_t, const int32_t *);
++
+ #ifdef __cplusplus
+ } /* extern "C" */
+ #endif
