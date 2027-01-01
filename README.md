@@ -1,4 +1,4 @@
-# Quma-Vision（开源补丁版，已补齐官方交织 M-RoPE）
+﻿# Quma-Vision（开源补丁版，已补齐官方交织 M-RoPE）
 
 > 面向 AMD RDNA 3 / 3.5 核显（780M / 890M 等）的 Qwen4-35B-A3B 本地推理服务：在 [Quma v0.2.3](https://github.com/Zenon-Chen/Quma) 基础上，补齐 Qwen4 多模态视觉输入（OpenAI `image_url`）与官方配置的交织 M-RoPE（T/H/W 三维位置编码），并保持原有的 DFlash2 树投机解码、OpenAI 兼容 HTTP/SSE 与工具调用能力。
 
@@ -93,3 +93,19 @@ quma-vision/
 如果本地显存/内存不足以直接跑官方 BF16/FP8 全尺寸模型，可以先按照 Quma 这类**文本推理引擎 + 官方量化/内核优化**的方式，把纯文本能力稳定跑起来；在文本主干已经能跑、且预留了 token embedding 注入与位置编码扩展的基础上，再按本仓库思路**补充挂载视觉投影器（mmproj）与视觉 token 模板**，逐步补齐多模态能力。
 
 这不是说任意纯文本模型都能无训练地变成原生 VLM：真正效果仍依赖模型是否原生支持图像、是否有匹配的视觉投影器与词表/模板；但在资源有限的核显机器上，这是一条务实的工程路径：先保证文本可用，再渐进式加视觉，而不是一开始就硬上放不下的原版大模型。
+
+## 2027-01-02 更新：Quma-v2（PR#12 + VQ4D-S10 + LM4_i8）含图 DFlash2 实测补丁
+
+> 本仓库主分支仍保留 Quma v0.2.3 + PR7 视觉/M-RoPE 的历史基线；本次新增的是 **Quma-v2 分支材料**（v2 权重 `moe_mode=2`，PR#12 head `3de1385cd0`），不包含任何模型权重、DLL/EXE 或二进制资产。Quma-v1 权重已从本机删除，因此本次只发布 v2 版本。
+
+- 增量目录：`patches/v2-pr12-vision-dflash2/`
+- 讨论文案：`docs/V2-PR12-DISCUSSION.md`（含长上下文复读、Quma 256K 上限与 xhigh 视觉抽取问题）
+- 视觉桥源码：`vision-bridge/quma_vision_bridge.cpp`（已同步到当前含视频 pair 版本）
+- 基线：`Zenon-Chen/Quma` PR#12 head `3de1385cd0a94054956562b5193acf2dfb809e29`，在此之上叠加 M-RoPE 补丁与含图 DFlash2 解锁
+- A/B 实测（780M，64K）：
+  - 单页发票（663 prompt / 78 gen）：禁含图 DFlash2 31.21 tok/s → 解锁 71.46 tok/s，字段逐字一致
+  - 5 页凭证整份（9263 prompt / 2216 gen）：禁含图 DFlash2 29.37 tok/s → 解锁 52.82 tok/s，5 节逐字一致
+  - bbox 0-1000 归一化 AVG_NORM_IOU 0.974 不变；视频 3s 2fps DFlash2 生效（94 轮）
+- 当前困难（希望大神指点/一起探讨）：Qwen4#34 100k+ 复读/重复工具调用、Quma `QUMA_MAX_CTX_LEN=262144` 与 780M FP16 KV 上限、`reasoning_effort=xhigh` 在多模态抽取下容易耗尽输出预算。
+
+详情见 `docs/V2-PR12-DISCUSSION.md` 与 `patches/v2-pr12-vision-dflash2/ISSUE_DRAFT.md`。
